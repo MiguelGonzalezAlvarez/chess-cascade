@@ -404,7 +404,7 @@ export interface MutationHooks {
     ctx: HookContext,
     move: CandidateMove,
     piece: Piece,
-  ) => CandidateMove | void;
+  ) => CandidateMove | undefined;
   readonly onAfterMove?: (ctx: HookContext, move: CandidateMove, piece: Piece) => void;
   readonly onCapture?: (ctx: HookContext, attacker: Piece, captured: Piece, at: Coord) => void;
   readonly onPieceDestroyed?: (

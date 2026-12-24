@@ -1,0 +1,812 @@
+import {
+  cloneState,
+  getPieceAt,
+  getPieceById,
+  getPieces,
+  movePiece,
+  removePiece,
+  updatePiece,
+} from './board';
+import { coordKey, manhattanDistance } from './coords';
+import {
+  getAllLegalMoves,
+  getLegalMovesForPiece,
+  getPromotionRow,
+  PROMOTION_OPTIONS,
+} from './moves';
+import { nextRandom as prngNextRandom } from './rng';
+import { computeThreatMap, detectPins, getCheckingPieces } from './threats';
+import type {
+  CandidateMove,
+  Coord,
+  EnemyIntent,
+  ExecuteMoveResult,
+  GameEvent,
+  GameState,
+  HookContext,
+  LegalMoveModifiers,
+  MutationDef,
+  Piece,
+  PieceKind,
+  PinInfo,
+  SimulationResult,
+} from './types';
+
+// ---------------------------------------------------------------------------
+// Mutation Hook Registry (deterministic priority order)
+// ---------------------------------------------------------------------------
+
+const mutationRegistry = new Map<string, MutationDef>();
+
+function sortMutations(defs: MutationDef[]): MutationDef[] {
+  return defs.sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+export function registerMutation(def: MutationDef): void {
+  mutationRegistry.set(def.id, def);
+}
+
+export function unregisterMutation(id: string): void {
+  mutationRegistry.delete(id);
+}
+
+export function clearMutations(): void {
+  mutationRegistry.clear();
+}
+
+export function getRegisteredMutations(): readonly MutationDef[] {
+  return sortMutations([...mutationRegistry.values()]);
+}
+
+export function getActiveMutations(state: GameState): readonly MutationDef[] {
+  const active: MutationDef[] = [];
+  for (const id of state.activeMutations) {
+    const def = mutationRegistry.get(id);
+    if (def) active.push(def);
+  }
+  return sortMutations(active);
+}
+
+// ---------------------------------------------------------------------------
+// Hook Context & Safety Enforcement
+// ---------------------------------------------------------------------------
+
+interface InternalHookContext extends HookContext {
+  capReached: boolean;
+}
+
+export function createHookContext(initialState: GameState, isDryRun: boolean): InternalHookContext {
+  const events: GameEvent[] = [];
+  const ctx: InternalHookContext = {
+    state: cloneState(initialState),
+    events,
+    chainDepth: 0,
+    capReached: false,
+    isDryRun,
+    emit(event: GameEvent): boolean {
+      if (ctx.capReached) return false;
+      const limit = ctx.state.safety.maxEventsPerTurn;
+      if (ctx.state.eventCountThisTurn >= limit) {
+        ctx.capReached = true;
+        events.push({
+          type: 'CHAIN_CAP_REACHED',
+          limit: 'maxEventsPerTurn',
+          value: ctx.state.eventCountThisTurn,
+        });
+        return false;
+      }
+      events.push(event);
+      ctx.state = {
+        ...ctx.state,
+        eventCountThisTurn: ctx.state.eventCountThisTurn + 1,
+      };
+      return true;
+    },
+    nextRandom(): number {
+      const step = prngNextRandom(ctx.state.rngState);
+      ctx.state = { ...ctx.state, rngState: step.nextState };
+      return step.value;
+    },
+  };
+  return ctx;
+}
+
+function getMutationModifierResolver(isDryRun = true) {
+  return (
+    state: GameState,
+    piece: Piece,
+    baseModifiers: LegalMoveModifiers,
+  ): LegalMoveModifiers => {
+    const active = getActiveMutations(state);
+    if (active.length === 0) return baseModifiers;
+
+    const ctx = createHookContext(state, isDryRun);
+    const modifiers: LegalMoveModifiers = {
+      rayModifiers: { ...baseModifiers.rayModifiers },
+      extraMoves: [...baseModifiers.extraMoves],
+    };
+    for (const def of active) {
+      def.hooks.onCalculateLegalMoves?.(ctx, piece, modifiers);
+    }
+    return modifiers;
+  };
+}
+
+export function getLegalMoves(state: GameState, pieceId: string): CandidateMove[] {
+  return getLegalMovesForPiece(state, pieceId, getMutationModifierResolver(true));
+}
+
+export function getAllTeamLegalMoves(state: GameState, team: 'player' | 'enemy'): CandidateMove[] {
+  return getAllLegalMoves(state, team, getMutationModifierResolver(true));
+}
+
+// ---------------------------------------------------------------------------
+// Destruction, Gold, and Status Helpers
+// ---------------------------------------------------------------------------
+
+export function awardGold(
+  ctx: InternalHookContext,
+  amount: number,
+  source: Extract<GameEvent, { type: 'GOLD_EARNED' }>['source'],
+  at?: Coord,
+): void {
+  if (amount <= 0) return;
+  const totalGold = ctx.state.gold + amount;
+  ctx.state = {
+    ...ctx.state,
+    gold: totalGold,
+    playerStats: {
+      ...ctx.state.playerStats,
+      totalGoldEarned: ctx.state.playerStats.totalGoldEarned + amount,
+    },
+  };
+  ctx.emit({
+    type: 'GOLD_EARNED',
+    amount,
+    totalGold,
+    source,
+    ...(at ? { at: { ...at } } : {}),
+  });
+}
+
+export function destroyPieceWithHooks(
+  ctx: InternalHookContext,
+  pieceId: string,
+  cause: Extract<GameEvent, { type: 'PIECE_DESTROYED' }>['cause'],
+  sourceId?: string,
+  destroyedIds?: string[],
+): boolean {
+  const target = getPieceById(ctx.state, pieceId);
+  if (!target) return false;
+
+  if (ctx.chainDepth >= ctx.state.safety.maxChainDepth) {
+    if (!ctx.capReached) {
+      ctx.capReached = true;
+      ctx.events.push({
+        type: 'CHAIN_CAP_REACHED',
+        limit: 'maxChainDepth',
+        value: ctx.chainDepth,
+      });
+    }
+    return false;
+  }
+
+  // Reinforced pieces absorb damage until HP reaches 0.
+  if (target.hp > 1) {
+    ctx.state = updatePiece(ctx.state, pieceId, { hp: target.hp - 1 });
+    return false;
+  }
+
+  const at: Coord = { ...target.pos };
+  ctx.state = removePiece(ctx.state, pieceId);
+  destroyedIds?.push(pieceId);
+
+  ctx.state = {
+    ...ctx.state,
+    playerStats: {
+      ...ctx.state.playerStats,
+      captures:
+        target.team === 'enemy'
+          ? ctx.state.playerStats.captures + 1
+          : ctx.state.playerStats.captures,
+      piecesLost:
+        target.team === 'player'
+          ? ctx.state.playerStats.piecesLost + 1
+          : ctx.state.playerStats.piecesLost,
+    },
+  };
+
+  ctx.emit({
+    type: 'PIECE_DESTROYED',
+    pieceId: target.id,
+    kind: target.kind,
+    team: target.team,
+    at,
+    cause,
+  });
+
+  if (target.material === 'golden' && target.team === 'enemy') {
+    awardGold(ctx, 5, 'golden_piece', at);
+  }
+
+  ctx.chainDepth += 1;
+  try {
+    for (const def of getActiveMutations(ctx.state)) {
+      def.hooks.onPieceDestroyed?.(ctx, target, cause, sourceId);
+      if (ctx.capReached) break;
+    }
+  } finally {
+    ctx.chainDepth -= 1;
+  }
+
+  return true;
+}
+
+export function evaluateOutcome(state: GameState): {
+  readonly status: GameState['status'];
+  readonly defeatReason?: 'king_lost' | 'out_of_moves';
+} {
+  const playerKings = getPieces(state, { team: 'player', kind: 'king' });
+  const enemyKings = getPieces(state, { team: 'enemy', kind: 'king' });
+  const enemies = getPieces(state, { team: 'enemy' });
+
+  // Victory check runs first so a sacrificial final strike that clears the
+  // objective still counts as a win.
+  if (state.roomObjective === 'eliminate_king' && enemyKings.length === 0) {
+    return { status: 'victory' };
+  }
+  if (state.roomObjective === 'clear_board' && enemies.length === 0) {
+    return { status: 'victory' };
+  }
+
+  if (playerKings.length === 0) {
+    return { status: 'defeat', defeatReason: 'king_lost' };
+  }
+  if (state.movesRemaining <= 0) {
+    return { status: 'defeat', defeatReason: 'out_of_moves' };
+  }
+
+  return { status: state.status === 'awaiting_promotion' ? 'awaiting_promotion' : 'playing' };
+}
+
+function finalizeStatusAndEvents(ctx: InternalHookContext): void {
+  if (ctx.state.status === 'victory' || ctx.state.status === 'defeat') return;
+  const outcome = evaluateOutcome(ctx.state);
+  if (outcome.status === 'victory') {
+    ctx.state = {
+      ...ctx.state,
+      status: 'victory',
+      enemyIntent: null,
+      playerStats: {
+        ...ctx.state.playerStats,
+        roomsCleared: ctx.state.playerStats.roomsCleared + 1,
+      },
+    };
+    ctx.emit({
+      type: 'VICTORY',
+      turn: ctx.state.turn,
+      objective: ctx.state.roomObjective,
+    });
+  } else if (outcome.status === 'defeat') {
+    ctx.state = {
+      ...ctx.state,
+      status: 'defeat',
+      enemyIntent: null,
+    };
+    ctx.emit({
+      type: 'DEFEAT',
+      turn: ctx.state.turn,
+      reason: outcome.defeatReason ?? 'out_of_moves',
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Core Simulation & Execution (shared deterministic runner)
+// ---------------------------------------------------------------------------
+
+function runPlayerMoveInternal(
+  inputState: GameState,
+  requestedMove: CandidateMove,
+  isDryRun: boolean,
+): SimulationResult {
+  const ctx = createHookContext(
+    {
+      ...inputState,
+      eventCountThisTurn: 0,
+    },
+    isDryRun,
+  );
+
+  const movingPieceInitial = getPieceById(ctx.state, requestedMove.pieceId);
+  if (!movingPieceInitial) {
+    throw new Error(`Piece "${requestedMove.pieceId}" not found`);
+  }
+  if (movingPieceInitial.team !== 'player') {
+    throw new Error(`Cannot execute player move for enemy piece "${movingPieceInitial.id}"`);
+  }
+  if (ctx.state.status !== 'playing') {
+    throw new Error(`Cannot execute move while game status is "${ctx.state.status}"`);
+  }
+
+  let move = requestedMove;
+  const activeMutations = getActiveMutations(ctx.state);
+
+  // 1. onBeforeMove hooks
+  for (const def of activeMutations) {
+    const overridden = def.hooks.onBeforeMove?.(ctx, move, movingPieceInitial);
+    if (overridden) {
+      move = overridden;
+    }
+  }
+
+  const capturedIds: string[] = [];
+  const destroyedIds: string[] = [];
+
+  // Decrement player move counter.
+  ctx.state = {
+    ...ctx.state,
+    movesRemaining: Math.max(0, ctx.state.movesRemaining - 1),
+  };
+
+  ctx.emit({
+    type: 'MOVE_STARTED',
+    pieceId: move.pieceId,
+    team: 'player',
+    from: { ...move.from },
+    to: { ...move.to },
+  });
+
+  // 2. Emit movement path segments (steps, bounces, wraps, pierces).
+  let bounceIndex = 0;
+  for (const seg of move.path) {
+    if (seg.kind === 'bounce') {
+      bounceIndex += 1;
+      ctx.emit({
+        type: 'BOUNCE',
+        pieceId: move.pieceId,
+        at: { ...seg.from },
+        newDir: {
+          dx: Math.sign(seg.to.col - seg.from.col),
+          dy: Math.sign(seg.to.row - seg.from.row),
+        },
+        bounceIndex,
+      });
+    } else if (seg.kind === 'wrap') {
+      ctx.emit({
+        type: 'WRAP_AROUND',
+        pieceId: move.pieceId,
+        from: { ...seg.from },
+        to: { ...seg.to },
+      });
+    }
+    ctx.emit({
+      type: 'STEP',
+      pieceId: move.pieceId,
+      from: { ...seg.from },
+      to: { ...seg.to },
+    });
+  }
+
+  // 3. Resolve pierced enemies along the ray.
+  for (const piercedId of move.pierceIds) {
+    const piercedPiece = getPieceById(ctx.state, piercedId);
+    if (!piercedPiece || piercedPiece.team === 'player') continue;
+    ctx.emit({
+      type: 'PIERCE',
+      attackerId: move.pieceId,
+      targetId: piercedPiece.id,
+      at: { ...piercedPiece.pos },
+    });
+    capturedIds.push(piercedPiece.id);
+    const attacker = getPieceById(ctx.state, move.pieceId);
+    if (attacker) {
+      for (const def of getActiveMutations(ctx.state)) {
+        def.hooks.onCapture?.(ctx, attacker, piercedPiece, piercedPiece.pos);
+        if (ctx.capReached) break;
+      }
+    }
+    destroyPieceWithHooks(ctx, piercedPiece.id, 'capture', move.pieceId, destroyedIds);
+  }
+
+  // 4. Resolve destination capture if occupied by an enemy.
+  const destinationPiece = getPieceAt(ctx.state, move.to);
+  let attackerSurvivesMove = true;
+  if (destinationPiece && destinationPiece.team === 'enemy') {
+    ctx.emit({
+      type: 'CAPTURE',
+      attackerId: move.pieceId,
+      targetId: destinationPiece.id,
+      at: { ...move.to },
+      targetKind: destinationPiece.kind,
+      targetMaterial: destinationPiece.material,
+    });
+    capturedIds.push(destinationPiece.id);
+    const attacker = getPieceById(ctx.state, move.pieceId);
+    if (attacker) {
+      for (const def of getActiveMutations(ctx.state)) {
+        def.hooks.onCapture?.(ctx, attacker, destinationPiece, move.to);
+        if (ctx.capReached) break;
+      }
+    }
+    const destroyed = destroyPieceWithHooks(
+      ctx,
+      destinationPiece.id,
+      'capture',
+      move.pieceId,
+      destroyedIds,
+    );
+    // If a reinforced enemy absorbed the hit and remains on the destination square,
+    // keep the moving piece at the last open square before destination (or its origin).
+    if (!destroyed && getPieceAt(ctx.state, move.to)?.id === destinationPiece.id) {
+      attackerSurvivesMove = false;
+    }
+  }
+
+  // 5. Move the attacking piece if still alive and destination is free.
+  const moverAfterCaptures = getPieceById(ctx.state, move.pieceId);
+  if (moverAfterCaptures && attackerSurvivesMove && !getPieceAt(ctx.state, move.to)) {
+    ctx.state = movePiece(ctx.state, move.pieceId, move.to);
+  }
+
+  // 6. Detect newly formed pins created by the player.
+  const pinsDetected: PinInfo[] = detectPins(ctx.state, 'player');
+  for (const pin of pinsDetected) {
+    ctx.emit({ type: 'PIN_DETECTED', pin });
+  }
+
+  // 7. onAfterMove hooks.
+  const moverAfterMove = getPieceById(ctx.state, move.pieceId);
+  if (moverAfterMove) {
+    for (const def of getActiveMutations(ctx.state)) {
+      def.hooks.onAfterMove?.(ctx, move, moverAfterMove);
+      if (ctx.capReached) break;
+    }
+  }
+
+  // 8. Check pawn promotion requirement.
+  const promoCandidate = getPieceById(ctx.state, move.pieceId);
+  const promoRow = getPromotionRow('player', ctx.state.config.rows);
+  if (
+    promoCandidate &&
+    (promoCandidate.kind === 'pawn' || promoCandidate.kind === 'ghost_pawn') &&
+    promoCandidate.pos.row === promoRow
+  ) {
+    ctx.state = {
+      ...ctx.state,
+      status: 'awaiting_promotion',
+      pendingPromotion: {
+        pieceId: promoCandidate.id,
+        coord: { ...promoCandidate.pos },
+        options: [...PROMOTION_OPTIONS],
+      },
+    };
+    ctx.emit({
+      type: 'PROMOTION_REQUIRED',
+      pieceId: promoCandidate.id,
+      at: { ...promoCandidate.pos },
+      options: [...PROMOTION_OPTIONS],
+    });
+  }
+
+  // 9. Check detection + onCheck hooks.
+  const checkingPieces = getCheckingPieces(ctx.state, 'enemy', getMutationModifierResolver(true));
+  const givesCheck = checkingPieces.length > 0;
+  if (givesCheck) {
+    const enemyKing = getPieces(ctx.state, { team: 'enemy', kind: 'king' })[0];
+    if (enemyKing) {
+      const attackerIds = checkingPieces.map((p) => p.id);
+      ctx.state = {
+        ...ctx.state,
+        playerStats: {
+          ...ctx.state.playerStats,
+          checksDelivered: ctx.state.playerStats.checksDelivered + 1,
+        },
+      };
+      ctx.emit({
+        type: 'CHECK_TRIGGERED',
+        targetKingId: enemyKing.id,
+        targetTeam: 'enemy',
+        attackerIds,
+      });
+      for (const def of getActiveMutations(ctx.state)) {
+        def.hooks.onCheck?.(ctx, enemyKing, attackerIds);
+        if (ctx.capReached) break;
+      }
+    }
+  }
+
+  // 10. Evaluate win/loss status.
+  finalizeStatusAndEvents(ctx);
+
+  // Track max chain length for player stats.
+  if (ctx.events.length > ctx.state.playerStats.maxChainLength) {
+    ctx.state = {
+      ...ctx.state,
+      playerStats: {
+        ...ctx.state.playerStats,
+        maxChainLength: ctx.events.length,
+      },
+    };
+  }
+
+  // 11. Compute updated threat maps and previewed enemy intent.
+  const resolver = getMutationModifierResolver(true);
+  const playerThreats = computeThreatMap(ctx.state, 'player', resolver);
+  const enemyThreats = computeThreatMap(ctx.state, 'enemy', resolver);
+
+  if (ctx.state.status === 'playing') {
+    ctx.state = {
+      ...ctx.state,
+      enemyIntent: computeEnemyTurn(ctx.state),
+    };
+  }
+
+  return {
+    move,
+    events: ctx.events,
+    previewState: ctx.state,
+    capturedIds,
+    destroyedIds,
+    pinsDetected,
+    enemyThreats,
+    playerThreats,
+    givesCheck,
+    capReached: ctx.capReached,
+    isDryRun,
+  };
+}
+
+/**
+ * Pure dry-run simulation for preview overlays.
+ * GUARANTEED never to mutate the input `state`.
+ */
+export function simulateMove(state: GameState, move: CandidateMove): SimulationResult {
+  return runPlayerMoveInternal(state, move, true);
+}
+
+/**
+ * Executes a player move deterministically and returns the updated state,
+ * ordered event queue, and full simulation summary.
+ */
+export function executeMove(state: GameState, move: CandidateMove): ExecuteMoveResult {
+  const result = runPlayerMoveInternal(state, move, false);
+  return {
+    state: result.previewState,
+    events: result.events,
+    result,
+  };
+}
+
+/**
+ * Completes a pending mutant/standard pawn promotion.
+ */
+export function applyPromotion(
+  state: GameState,
+  pieceId: string,
+  toKind: PieceKind,
+): { readonly state: GameState; readonly events: readonly GameEvent[] } {
+  const pending = state.pendingPromotion;
+  if (state.status !== 'awaiting_promotion' || !pending || pending.pieceId !== pieceId) {
+    throw new Error(`No pending promotion for piece "${pieceId}"`);
+  }
+  if (!pending.options.includes(toKind)) {
+    throw new Error(`Invalid promotion target "${toKind}" for piece "${pieceId}"`);
+  }
+
+  const ctx = createHookContext(state, false);
+  const piece = getPieceById(ctx.state, pieceId);
+  if (!piece) {
+    throw new Error(`Promoting piece "${pieceId}" missing from board`);
+  }
+
+  const fromKind = piece.kind;
+  ctx.state = updatePiece(ctx.state, pieceId, { kind: toKind });
+  ctx.state = {
+    ...ctx.state,
+    status: 'playing',
+    pendingPromotion: undefined,
+  };
+
+  ctx.emit({
+    type: 'PROMOTION_APPLIED',
+    pieceId,
+    fromKind,
+    toKind,
+    at: { ...piece.pos },
+  });
+
+  const promoted = getPieceById(ctx.state, pieceId);
+  if (promoted) {
+    for (const def of getActiveMutations(ctx.state)) {
+      def.hooks.onPromote?.(ctx, promoted, fromKind, toKind);
+      if (ctx.capReached) break;
+    }
+  }
+
+  finalizeStatusAndEvents(ctx);
+  if (ctx.state.status === 'playing') {
+    ctx.state = {
+      ...ctx.state,
+      enemyIntent: computeEnemyTurn(ctx.state),
+    };
+  }
+
+  return { state: ctx.state, events: ctx.events };
+}
+
+// ---------------------------------------------------------------------------
+// Tactical Enemy AI
+// ---------------------------------------------------------------------------
+
+function scoreEnemyMove(
+  state: GameState,
+  move: CandidateMove,
+): { readonly score: number; readonly reason: EnemyIntent['reason'] } {
+  const playerKing = getPieces(state, { team: 'player', kind: 'king' })[0];
+  let score = 0;
+  let reason: EnemyIntent['reason'] = 'reposition';
+
+  if (move.captureIds.length > 0) {
+    const target = getPieceById(state, move.captureIds[0] ?? '');
+    if (target) {
+      if (target.kind === 'king') {
+        return { score: 10000, reason: 'capture_king' };
+      }
+      score += 100 + target.value * 10;
+      reason = 'capture_piece';
+    }
+  }
+
+  // Prefer positions closer to the player's king.
+  if (playerKing) {
+    const distBefore = manhattanDistance(move.from, playerKing.pos);
+    const distAfter = manhattanDistance(move.to, playerKing.pos);
+    if (distAfter < distBefore) {
+      score += (distBefore - distAfter) * 4;
+      if (reason === 'reposition') reason = 'advance';
+    }
+  }
+
+  // Mild preference for central control.
+  const centerCol = (state.config.cols - 1) / 2;
+  const centerRow = (state.config.rows - 1) / 2;
+  const centerDist = Math.abs(move.to.col - centerCol) + Math.abs(move.to.row - centerRow);
+  score -= centerDist * 0.5;
+
+  // Reward checking the player's king.
+  const targetOccupant = getPieceAt(state, move.to);
+  if (!targetOccupant || targetOccupant.team === 'player') {
+    let preview = cloneState(state);
+    if (targetOccupant) {
+      preview = removePiece(preview, targetOccupant.id);
+    }
+    preview = movePiece(preview, move.pieceId, move.to);
+    if (getCheckingPieces(preview, 'player').length > 0) {
+      score += 25;
+      if (reason === 'reposition' || reason === 'advance') {
+        reason = 'check';
+      }
+    }
+  }
+
+  return { score, reason };
+}
+
+/**
+ * Selects the enemy's next tactical move deterministically.
+ */
+export function computeEnemyTurn(state: GameState): EnemyIntent | null {
+  if (state.status !== 'playing') return null;
+  const legalMoves = getAllLegalMoves(state, 'enemy');
+  if (legalMoves.length === 0) return null;
+
+  let best: EnemyIntent | null = null;
+  let bestScore = Number.NEGATIVE_INFINITY;
+
+  for (const move of legalMoves) {
+    const evaluated = scoreEnemyMove(state, move);
+    const isTieBreakBetter =
+      evaluated.score === bestScore &&
+      best !== null &&
+      `${move.pieceId}:${coordKey(move.to)}`.localeCompare(
+        `${best.pieceId}:${coordKey(best.move.to)}`,
+      ) < 0;
+
+    if (evaluated.score > bestScore || isTieBreakBetter) {
+      bestScore = evaluated.score;
+      best = {
+        pieceId: move.pieceId,
+        move,
+        reason: evaluated.reason,
+      };
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Executes the enemy turn, fires `onTurnEnd` hooks, advances the turn counter,
+ * and evaluates victory/defeat conditions.
+ */
+export function executeEnemyTurn(state: GameState): {
+  readonly state: GameState;
+  readonly events: readonly GameEvent[];
+} {
+  if (state.status !== 'playing') {
+    return { state, events: [] };
+  }
+
+  const ctx = createHookContext(
+    {
+      ...state,
+      eventCountThisTurn: 0,
+    },
+    false,
+  );
+
+  ctx.emit({ type: 'ENEMY_TURN_START', turn: ctx.state.turn });
+
+  const intent = state.enemyIntent ?? computeEnemyTurn(ctx.state);
+  if (intent && getPieceById(ctx.state, intent.pieceId)) {
+    const { move } = intent;
+    const target = getPieceAt(ctx.state, move.to);
+    let capturedPieceId: string | undefined;
+    let canOccupy = true;
+
+    if (target && target.team === 'player') {
+      capturedPieceId = target.id;
+      const destroyed = destroyPieceWithHooks(ctx, target.id, 'capture', move.pieceId);
+      if (!destroyed && getPieceAt(ctx.state, move.to)?.id === target.id) {
+        canOccupy = false;
+      }
+    }
+
+    if (canOccupy && getPieceById(ctx.state, move.pieceId) && !getPieceAt(ctx.state, move.to)) {
+      ctx.state = movePiece(ctx.state, move.pieceId, move.to);
+    }
+
+    ctx.emit({
+      type: 'ENEMY_MOVE',
+      pieceId: move.pieceId,
+      from: { ...move.from },
+      to: { ...move.to },
+      ...(capturedPieceId ? { capturedPieceId } : {}),
+    });
+
+    const checkingPlayer = getCheckingPieces(ctx.state, 'player');
+    if (checkingPlayer.length > 0) {
+      const playerKing = getPieces(ctx.state, { team: 'player', kind: 'king' })[0];
+      if (playerKing) {
+        ctx.emit({
+          type: 'CHECK_TRIGGERED',
+          targetKingId: playerKing.id,
+          targetTeam: 'player',
+          attackerIds: checkingPlayer.map((p) => p.id),
+        });
+      }
+    }
+  }
+
+  // Run onTurnEnd hooks (e.g., lateral gravity, burning tiles in M5).
+  for (const def of getActiveMutations(ctx.state)) {
+    def.hooks.onTurnEnd?.(ctx);
+    if (ctx.capReached) break;
+  }
+
+  finalizeStatusAndEvents(ctx);
+
+  if (ctx.state.status === 'playing') {
+    ctx.state = {
+      ...ctx.state,
+      turn: ctx.state.turn + 1,
+      enemyIntent: computeEnemyTurn(ctx.state),
+    };
+  }
+
+  return { state: ctx.state, events: ctx.events };
+}
