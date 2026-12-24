@@ -61,6 +61,8 @@ export function getBaseRayModifiers(state: GameState): RayModifiers {
   };
 }
 
+export const INHERITED_ROOK_VECTORS_TAG = 'inherited_rook_vectors';
+
 export function getSlidingDirections(kind: PieceKind): readonly Vec2[] {
   switch (kind) {
     case 'rook':
@@ -73,6 +75,13 @@ export function getSlidingDirections(kind: PieceKind): readonly Vec2[] {
     default:
       return [];
   }
+}
+
+export function getPieceSlidingDirections(piece: Piece): readonly Vec2[] {
+  if (piece.kind === 'bishop' && piece.tags?.includes(INHERITED_ROOK_VECTORS_TAG)) {
+    return ALL_DIRS;
+  }
+  return getSlidingDirections(piece.kind);
 }
 
 export function isSlidingPiece(kind: PieceKind): boolean {
@@ -354,7 +363,7 @@ export function getLegalMovesForPiece(
   let moves: CandidateMove[] = [];
 
   if (isSlidingPiece(piece.kind)) {
-    for (const dir of getSlidingDirections(piece.kind)) {
+    for (const dir of getPieceSlidingDirections(piece)) {
       moves.push(...traceRayMoves(state, piece, dir, rayModifiers));
     }
   } else if (piece.kind === 'knight' || piece.kind === 'electric_knight') {

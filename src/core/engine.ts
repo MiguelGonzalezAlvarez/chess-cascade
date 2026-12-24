@@ -7,7 +7,8 @@ import {
   removePiece,
   updatePiece,
 } from './board';
-import { coordKey, manhattanDistance } from './coords';
+import { applyActiveBossTurnEndEffects, handleMirrorSpawnOnCapture } from './bosses';
+import { coordKey, getAdjacentCoords, manhattanDistance } from './coords';
 import {
   getAllLegalMoves,
   getLegalMovesForPiece,
@@ -16,6 +17,15 @@ import {
 } from './moves';
 import { nextRandom as prngNextRandom } from './rng';
 import { computeThreatMap, detectPins, getCheckingPieces } from './threats';
+import {
+  applyGoldenTilesAlongPath,
+  applyTileEffectOnEnter,
+  handleAltarCreationOnEnemyCapture,
+  hasPieceTag,
+  removePieceTag,
+  STUNNED_TAG,
+  type TileEffectCallbacks,
+} from './tiles';
 import type {
   CandidateMove,
   Coord,
@@ -26,6 +36,7 @@ import type {
   HookContext,
   LegalMoveModifiers,
   MutationDef,
+  PathSegment,
   Piece,
   PieceKind,
   PinInfo,
@@ -214,9 +225,12 @@ export function destroyPieceWithHooks(
     return false;
   }
 
-  // Reinforced pieces absorb damage until HP reaches 0.
+  // Reinforced pieces absorb their first hit, downgrading material to normal.
   if (target.hp > 1) {
-    ctx.state = updatePiece(ctx.state, pieceId, { hp: target.hp - 1 });
+    ctx.state = updatePiece(ctx.state, pieceId, {
+      hp: target.hp - 1,
+      ...(target.material === 'reinforced' ? { material: 'normal' } : {}),
+    });
     return false;
   }
 
@@ -254,6 +268,30 @@ export function destroyPieceWithHooks(
 
   ctx.chainDepth += 1;
   try {
+    // Volatile pieces explode adjacent enemies upon destruction.
+    if (target.material === 'volatile' && !getHookCapReached(ctx)) {
+      const adjCoords = getAdjacentCoords(at, ctx.state.config, true);
+      const adjacentEnemies = adjCoords
+        .map((c) => getPieceAt(ctx.state, c))
+        .filter((p): p is Piece => p !== null && p.team === 'enemy');
+
+      if (adjacentEnemies.length > 0) {
+        const affectedIds = adjacentEnemies.map((p) => p.id);
+        ctx.emit({
+          type: 'EXPLOSION',
+          sourceId: target.id,
+          center: at,
+          radius: 1,
+          coords: adjCoords,
+          affectedIds,
+        });
+        for (const enemy of adjacentEnemies) {
+          if (getHookCapReached(ctx)) break;
+          destroyPieceWithHooks(ctx, enemy.id, 'explosion', target.id, destroyedIds);
+        }
+      }
+    }
+
     for (const def of getActiveMutations(ctx.state)) {
       def.hooks.onPieceDestroyed?.(ctx, target, cause, sourceId);
       if (getHookCapReached(ctx)) break;
@@ -365,6 +403,7 @@ function runPlayerMoveInternal(
 
   const capturedIds: string[] = [];
   const destroyedIds: string[] = [];
+  const mirrorCaptures: { piece: Piece; at: Coord }[] = [];
 
   // Decrement player move counter.
   ctx.state = {
@@ -411,6 +450,12 @@ function runPlayerMoveInternal(
     });
   }
 
+  const tileCallbacks: TileEffectCallbacks = {
+    destroyPiece: destroyPieceWithHooks,
+    awardGold,
+    destroyedIds,
+  };
+
   // 3. Resolve pierced enemies along the ray.
   for (const piercedId of move.pierceIds) {
     const piercedPiece = getPieceById(ctx.state, piercedId);
@@ -421,7 +466,6 @@ function runPlayerMoveInternal(
       targetId: piercedPiece.id,
       at: { ...piercedPiece.pos },
     });
-    capturedIds.push(piercedPiece.id);
     const attacker = getPieceById(ctx.state, move.pieceId);
     if (attacker) {
       for (const def of getActiveMutations(ctx.state)) {
@@ -429,7 +473,17 @@ function runPlayerMoveInternal(
         if (ctx.capReached) break;
       }
     }
-    destroyPieceWithHooks(ctx, piercedPiece.id, 'capture', move.pieceId, destroyedIds);
+    const destroyed = destroyPieceWithHooks(
+      ctx,
+      piercedPiece.id,
+      'capture',
+      move.pieceId,
+      destroyedIds,
+    );
+    if (destroyed) {
+      capturedIds.push(piercedPiece.id);
+      mirrorCaptures.push({ piece: piercedPiece, at: { ...piercedPiece.pos } });
+    }
   }
 
   // 4. Resolve destination capture if occupied by an enemy.
@@ -459,8 +513,11 @@ function runPlayerMoveInternal(
       move.pieceId,
       destroyedIds,
     );
+    if (destroyed) {
+      mirrorCaptures.push({ piece: destinationPiece, at: { ...move.to } });
+    }
     // If a reinforced enemy absorbed the hit and remains on the destination square,
-    // keep the moving piece at the last open square before destination (or its origin).
+    // keep the attacking piece at its origin square.
     if (!destroyed && getPieceAt(ctx.state, move.to)?.id === destinationPiece.id) {
       attackerSurvivesMove = false;
     }
@@ -470,6 +527,29 @@ function runPlayerMoveInternal(
   const moverAfterCaptures = getPieceById(ctx.state, move.pieceId);
   if (moverAfterCaptures && attackerSurvivesMove && !getPieceAt(ctx.state, move.to)) {
     ctx.state = movePiece(ctx.state, move.pieceId, move.to);
+
+    // Trigger golden tiles crossed along the path, then destination tile effect.
+    applyGoldenTilesAlongPath(ctx, move.pieceId, move.path, move.to, tileCallbacks);
+    const lastSeg = move.path[move.path.length - 1];
+    const moveDir = lastSeg
+      ? {
+          dx: Math.sign(lastSeg.to.col - lastSeg.from.col),
+          dy: Math.sign(lastSeg.to.row - lastSeg.from.row),
+        }
+      : { dx: Math.sign(move.to.col - move.from.col), dy: Math.sign(move.to.row - move.from.row) };
+    applyTileEffectOnEnter(ctx, move.pieceId, move.to, moveDir, tileCallbacks);
+  }
+
+  // Resolve Mirror boss spawns after the attacker has vacated its origin square.
+  for (const capture of mirrorCaptures) {
+    if (ctx.capReached) break;
+    handleMirrorSpawnOnCapture(ctx, capture.piece, capture.at);
+  }
+
+  // Player golden piece bonus on capture or move.
+  if (movingPieceInitial.material === 'golden') {
+    const bonus = capturedIds.length > 0 ? 2 : 1;
+    awardGold(ctx, bonus, 'golden_piece', getPieceById(ctx.state, move.pieceId)?.pos ?? move.to);
   }
 
   // 6. Detect newly formed pins created by the player.
@@ -487,14 +567,18 @@ function runPlayerMoveInternal(
     }
   }
 
-  // 8. Check pawn promotion requirement.
-  const promoCandidate = getPieceById(ctx.state, move.pieceId);
+  // 8. Check pawn promotion requirement (including pawns pushed by Pistón/Trampoline).
   const promoRow = getPromotionRow('player', ctx.state.config.rows);
-  if (
-    promoCandidate &&
-    (promoCandidate.kind === 'pawn' || promoCandidate.kind === 'ghost_pawn') &&
-    promoCandidate.pos.row === promoRow
-  ) {
+  const directPromo = getPieceById(ctx.state, move.pieceId);
+  const promoCandidate =
+    directPromo &&
+    (directPromo.kind === 'pawn' || directPromo.kind === 'ghost_pawn') &&
+    directPromo.pos.row === promoRow
+      ? directPromo
+      : getPieces(ctx.state, { team: 'player' }).find(
+          (p) => (p.kind === 'pawn' || p.kind === 'ghost_pawn') && p.pos.row === promoRow,
+        );
+  if (promoCandidate && ctx.state.status === 'playing') {
     ctx.state = {
       ...ctx.state,
       status: 'awaiting_promotion',
@@ -512,7 +596,7 @@ function runPlayerMoveInternal(
     });
   }
 
-  // 9. Check detection + onCheck hooks.
+  // 9. Check detection + Jaque-como-recurso (capped per room) + onCheck hooks.
   const checkingPieces = getCheckingPieces(ctx.state, 'enemy', getMutationModifierResolver(true));
   const givesCheck = checkingPieces.length > 0;
   if (givesCheck) {
@@ -532,6 +616,28 @@ function runPlayerMoveInternal(
         targetTeam: 'enemy',
         attackerIds,
       });
+
+      const maxAllowed = ctx.state.safety.maxCheckRewardsPerRoom;
+      if (ctx.state.checkRewardsUsed < maxAllowed) {
+        const countUsed = ctx.state.checkRewardsUsed + 1;
+        const bonusMoves = 1;
+        const rewardGold = 2;
+        ctx.state = {
+          ...ctx.state,
+          movesRemaining: ctx.state.movesRemaining + bonusMoves,
+          checkRewardsUsed: countUsed,
+        };
+        awardGold(ctx, rewardGold, 'check_reward', enemyKing.pos);
+        ctx.emit({
+          type: 'CHECK_REWARD',
+          kingId: enemyKing.id,
+          rewardGold,
+          bonusMoves,
+          countUsed,
+          maxAllowed,
+        });
+      }
+
       for (const def of getActiveMutations(ctx.state)) {
         def.hooks.onCheck?.(ctx, enemyKing, attackerIds);
         if (ctx.capReached) break;
@@ -565,8 +671,15 @@ function runPlayerMoveInternal(
     };
   }
 
+  // Attach push path segments generated by mutations/tiles (without mutating input move).
+  const pushSegments: PathSegment[] = ctx.events
+    .filter((e): e is Extract<GameEvent, { type: 'PIECE_PUSHED' }> => e.type === 'PIECE_PUSHED')
+    .map((e) => ({ from: { ...e.from }, to: { ...e.to }, kind: 'push' }));
+  const finalMove: CandidateMove =
+    pushSegments.length > 0 ? { ...move, path: [...move.path, ...pushSegments] } : move;
+
   return {
-    move,
+    move: finalMove,
     events: ctx.events,
     previewState: ctx.state,
     capturedIds,
@@ -721,7 +834,7 @@ function scoreEnemyMove(
  */
 export function computeEnemyTurn(state: GameState): EnemyIntent | null {
   if (state.status !== 'playing') return null;
-  const legalMoves = getAllLegalMoves(state, 'enemy');
+  const legalMoves = getAllLegalMoves(state, 'enemy', getMutationModifierResolver(true));
   if (legalMoves.length === 0) return null;
 
   let best: EnemyIntent | null = null;
@@ -771,51 +884,90 @@ export function executeEnemyTurn(state: GameState): {
 
   ctx.emit({ type: 'ENEMY_TURN_START', turn: ctx.state.turn });
 
+  const tileCallbacks: TileEffectCallbacks = {
+    destroyPiece: destroyPieceWithHooks,
+    awardGold,
+  };
+
   const intent = state.enemyIntent ?? computeEnemyTurn(ctx.state);
-  if (intent && getPieceById(ctx.state, intent.pieceId)) {
-    const { move } = intent;
-    const target = getPieceAt(ctx.state, move.to);
-    let capturedPieceId: string | undefined;
-    let canOccupy = true;
+  if (intent) {
+    const actingPiece = getPieceById(ctx.state, intent.pieceId);
+    if (actingPiece && hasPieceTag(actingPiece, STUNNED_TAG)) {
+      ctx.state = updatePiece(ctx.state, actingPiece.id, {
+        tags: removePieceTag(actingPiece, STUNNED_TAG),
+      });
+    } else if (actingPiece) {
+      const { move } = intent;
+      const target = getPieceAt(ctx.state, move.to);
+      let capturedPieceId: string | undefined;
+      let capturedPlayerPiece: Piece | null = null;
+      let canOccupy = true;
 
-    if (target && target.team === 'player') {
-      capturedPieceId = target.id;
-      const destroyed = destroyPieceWithHooks(ctx, target.id, 'capture', move.pieceId);
-      if (!destroyed && getPieceAt(ctx.state, move.to)?.id === target.id) {
-        canOccupy = false;
-      }
-    }
-
-    if (canOccupy && getPieceById(ctx.state, move.pieceId) && !getPieceAt(ctx.state, move.to)) {
-      ctx.state = movePiece(ctx.state, move.pieceId, move.to);
-    }
-
-    ctx.emit({
-      type: 'ENEMY_MOVE',
-      pieceId: move.pieceId,
-      from: { ...move.from },
-      to: { ...move.to },
-      ...(capturedPieceId ? { capturedPieceId } : {}),
-    });
-
-    const checkingPlayer = getCheckingPieces(ctx.state, 'player');
-    if (checkingPlayer.length > 0) {
-      const playerKing = getPieces(ctx.state, { team: 'player', kind: 'king' })[0];
-      if (playerKing) {
+      if (target && target.team === 'player') {
+        capturedPieceId = target.id;
         ctx.emit({
-          type: 'CHECK_TRIGGERED',
-          targetKingId: playerKing.id,
-          targetTeam: 'player',
-          attackerIds: checkingPlayer.map((p) => p.id),
+          type: 'CAPTURE',
+          attackerId: move.pieceId,
+          targetId: target.id,
+          at: { ...move.to },
+          targetKind: target.kind,
+          targetMaterial: target.material,
         });
+        const destroyed = destroyPieceWithHooks(ctx, target.id, 'capture', move.pieceId);
+        if (destroyed) {
+          capturedPlayerPiece = target;
+        } else if (getPieceAt(ctx.state, move.to)?.id === target.id) {
+          canOccupy = false;
+        }
+      }
+
+      if (canOccupy && getPieceById(ctx.state, move.pieceId) && !getPieceAt(ctx.state, move.to)) {
+        ctx.state = movePiece(ctx.state, move.pieceId, move.to);
+        const moveDir = {
+          dx: Math.sign(move.to.col - move.from.col),
+          dy: Math.sign(move.to.row - move.from.row),
+        };
+        applyTileEffectOnEnter(ctx, move.pieceId, move.to, moveDir, tileCallbacks);
+      }
+
+      if (capturedPlayerPiece) {
+        handleAltarCreationOnEnemyCapture(ctx, capturedPlayerPiece, move.to);
+      }
+
+      ctx.emit({
+        type: 'ENEMY_MOVE',
+        pieceId: move.pieceId,
+        from: { ...move.from },
+        to: { ...move.to },
+        ...(capturedPieceId ? { capturedPieceId } : {}),
+      });
+
+      const checkingPlayer = getCheckingPieces(
+        ctx.state,
+        'player',
+        getMutationModifierResolver(true),
+      );
+      if (checkingPlayer.length > 0) {
+        const playerKing = getPieces(ctx.state, { team: 'player', kind: 'king' })[0];
+        if (playerKing) {
+          ctx.emit({
+            type: 'CHECK_TRIGGERED',
+            targetKingId: playerKing.id,
+            targetTeam: 'player',
+            attackerIds: checkingPlayer.map((p) => p.id),
+          });
+        }
       }
     }
   }
 
-  // Run onTurnEnd hooks (e.g., lateral gravity, burning tiles in M5).
+  // Run onTurnEnd hooks and boss end-of-turn physics (e.g., lateral gravity).
   for (const def of getActiveMutations(ctx.state)) {
     def.hooks.onTurnEnd?.(ctx);
     if (ctx.capReached) break;
+  }
+  if (!ctx.capReached) {
+    applyActiveBossTurnEndEffects(ctx, tileCallbacks);
   }
 
   finalizeStatusAndEvents(ctx);
