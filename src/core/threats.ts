@@ -110,6 +110,18 @@ export function computeThreatMap(
           current = next;
         }
       }
+      if (piece.kind === 'crystal_queen') {
+        for (const offset of KNIGHT_OFFSETS) {
+          const raw = addVec(piece.pos, offset);
+          const target = isInBounds(raw, state.config)
+            ? raw
+            : toroidal
+              ? wrapCoord(raw, state.config)
+              : null;
+          if (!target || coordsEqual(target, piece.pos)) continue;
+          addThreat(attackedByCoord, threatsByPieceId, piece.id, target);
+        }
+      }
       continue;
     }
 

@@ -103,8 +103,79 @@ export function getCrystalQueenMaxCaptures(piece: Piece): number {
   return readNumericTag(piece.tags, 'maxCaptures') ?? CRYSTAL_QUEEN_MAX_CAPTURES;
 }
 
-function isMutantPromotionChoice(choice: string): choice is MutantPieceKind {
+export function isMutantPromotionChoice(choice: string): choice is MutantPieceKind {
   return (PROMOTION_MUTANT_KINDS as readonly string[]).includes(choice);
+}
+
+/**
+ * Applies mutant arrival effects when an `electric_knight` or `false_king`
+ * is promoted or lands on a new square.
+ */
+export function applyMutantArrivalEffects(
+  state: GameState,
+  piece: Piece,
+  pos: Coord,
+): MutantPromotionResult {
+  let nextState = state;
+  const events: GameEvent[] = [];
+
+  if (piece.kind === 'electric_knight') {
+    const orthogonalNeighbors = getAdjacentCoords(pos, nextState.config, false);
+    for (const neighbor of orthogonalNeighbors) {
+      const existingTile = getTile(nextState, neighbor);
+      if (existingTile.kind === 'electrified') continue;
+      nextState = setTile(nextState, {
+        coord: neighbor,
+        kind: 'electrified',
+        charges: 2,
+        metadata: { sourceId: piece.id },
+      });
+      events.push({
+        type: 'TILE_MODIFIED',
+        coord: { col: neighbor.col, row: neighbor.row },
+        previousKind: existingTile.kind,
+        nextKind: 'electrified',
+      });
+    }
+  } else if (piece.kind === 'false_king') {
+    const enemies = nextState.pieces
+      .filter((p) => p.team !== piece.team)
+      .sort((a, b) => a.pos.row - b.pos.row || a.pos.col - b.pos.col || a.id.localeCompare(b.id));
+
+    for (const enemy of enemies) {
+      const dist = chebyshevDistance(enemy.pos, pos);
+      if (dist === 0 || dist > 2) continue;
+
+      if (dist === 1) {
+        nextState = updatePiece(nextState, enemy.id, {
+          tags: ensureTag(enemy.tags, 'taunted'),
+        });
+        continue;
+      }
+
+      const stepCoord: Coord = {
+        col: enemy.pos.col + Math.sign(pos.col - enemy.pos.col),
+        row: enemy.pos.row + Math.sign(pos.row - enemy.pos.row),
+      };
+
+      if (isInBounds(stepCoord, nextState.config) && !getPieceAt(nextState, stepCoord)) {
+        const from = { col: enemy.pos.col, row: enemy.pos.row };
+        nextState = movePiece(nextState, enemy.id, stepCoord);
+        nextState = updatePiece(nextState, enemy.id, {
+          tags: ensureTag(getPieceById(nextState, enemy.id)?.tags, 'taunted'),
+        });
+        events.push({
+          type: 'PIECE_PUSHED',
+          pieceId: enemy.id,
+          from,
+          to: stepCoord,
+          sourceId: piece.id,
+        });
+      }
+    }
+  }
+
+  return { state: nextState, events };
 }
 
 /**
@@ -166,60 +237,11 @@ export function applyMutantPromotion(
     at: { col: pos.col, row: pos.row },
   });
 
-  if (choice === 'electric_knight') {
-    const orthogonalNeighbors = getAdjacentCoords(pos, nextState.config, false);
-    for (const neighbor of orthogonalNeighbors) {
-      const existingTile = getTile(nextState, neighbor);
-      if (existingTile.kind === 'electrified') continue;
-      nextState = setTile(nextState, {
-        coord: neighbor,
-        kind: 'electrified',
-        charges: 2,
-        metadata: { sourceId: piece.id },
-      });
-      events.push({
-        type: 'TILE_MODIFIED',
-        coord: { col: neighbor.col, row: neighbor.row },
-        previousKind: existingTile.kind,
-        nextKind: 'electrified',
-      });
-    }
-  } else if (choice === 'false_king') {
-    const enemies = nextState.pieces
-      .filter((p) => p.team !== piece.team)
-      .sort((a, b) => a.pos.row - b.pos.row || a.pos.col - b.pos.col || a.id.localeCompare(b.id));
-
-    for (const enemy of enemies) {
-      const dist = chebyshevDistance(enemy.pos, pos);
-      if (dist === 0 || dist > 2) continue;
-
-      if (dist === 1) {
-        nextState = updatePiece(nextState, enemy.id, {
-          tags: ensureTag(enemy.tags, 'taunted'),
-        });
-        continue;
-      }
-
-      const stepCoord: Coord = {
-        col: enemy.pos.col + Math.sign(pos.col - enemy.pos.col),
-        row: enemy.pos.row + Math.sign(pos.row - enemy.pos.row),
-      };
-
-      if (isInBounds(stepCoord, nextState.config) && !getPieceAt(nextState, stepCoord)) {
-        const from = { col: enemy.pos.col, row: enemy.pos.row };
-        nextState = movePiece(nextState, enemy.id, stepCoord);
-        nextState = updatePiece(nextState, enemy.id, {
-          tags: ensureTag(getPieceById(nextState, enemy.id)?.tags, 'taunted'),
-        });
-        events.push({
-          type: 'PIECE_PUSHED',
-          pieceId: enemy.id,
-          from,
-          to: stepCoord,
-          sourceId: piece.id,
-        });
-      }
-    }
+  const promotedPiece = getPieceById(nextState, piece.id);
+  if (promotedPiece) {
+    const arrival = applyMutantArrivalEffects(nextState, promotedPiece, pos);
+    nextState = arrival.state;
+    events.push(...arrival.events);
   }
 
   return { state: nextState, events };

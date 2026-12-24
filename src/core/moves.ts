@@ -366,6 +366,9 @@ export function getLegalMovesForPiece(
     for (const dir of getPieceSlidingDirections(piece)) {
       moves.push(...traceRayMoves(state, piece, dir, rayModifiers));
     }
+    if (piece.kind === 'crystal_queen') {
+      moves.push(...generateStepMoves(state, piece, KNIGHT_OFFSETS, 'jump', rayModifiers.toroidal));
+    }
   } else if (piece.kind === 'knight' || piece.kind === 'electric_knight') {
     moves = generateStepMoves(state, piece, KNIGHT_OFFSETS, 'jump', rayModifiers.toroidal);
   } else if (piece.kind === 'king' || piece.kind === 'false_king') {
