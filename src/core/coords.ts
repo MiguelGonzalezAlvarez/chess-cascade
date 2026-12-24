@@ -78,7 +78,7 @@ export function toAlgebraic(c: Coord): string {
  */
 export function fromAlgebraic(notation: string): Coord {
   const match = /^([a-zA-Z])(\d+)$/.exec(notation.trim());
-  if (!match || !match[1] || !match[2]) {
+  if (!match?.[1] || !match[2]) {
     throw new Error(`Invalid algebraic coordinate: "${notation}"`);
   }
   const col = match[1].toLowerCase().charCodeAt(0) - 97;
