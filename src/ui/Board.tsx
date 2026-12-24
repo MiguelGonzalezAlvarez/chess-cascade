@@ -12,6 +12,7 @@ import type {
   TileKind,
 } from '../core/types';
 import { MATERIAL_UI_META, PIECE_UI_META, TILE_UI_META } from './demoEncounters';
+import { FxLayer, type FxLayerHandle, type PlaybackSpeedMode } from './fx';
 import { PieceIcon } from './pieces';
 import { TrajectoryOverlay } from './TrajectoryOverlay';
 import type { EventVisualHighlights } from './useEventPlayer';
@@ -28,6 +29,8 @@ interface BoardProps {
   readonly disabled: boolean;
   readonly isShaking: boolean;
   readonly highlights: EventVisualHighlights;
+  readonly fxRef?: React.RefObject<FxLayerHandle | null>;
+  readonly speedMode?: PlaybackSpeedMode;
   readonly onSelectPiece: (pieceId: string | null) => void;
   readonly onHoverDest: (coord: Coord | null) => void;
   readonly onExecuteMove: (move: CandidateMove) => void;
@@ -107,6 +110,8 @@ export function Board({
   disabled,
   isShaking,
   highlights,
+  fxRef,
+  speedMode = '1x',
   onSelectPiece,
   onHoverDest,
   onExecuteMove,
@@ -116,6 +121,7 @@ export function Board({
   const [invalidDropKey, setInvalidDropKey] = useState<string | null>(null);
   const dragRef = useRef<DragSession | null>(null);
   const invalidTimerRef = useRef<number | null>(null);
+  const boardStageRef = useRef<HTMLDivElement | null>(null);
 
   const legalByDest = useMemo(() => {
     const map = new Map<string, CandidateMove>();
@@ -343,6 +349,7 @@ export function Board({
 
   return (
     <div
+      ref={boardStageRef}
       className={[
         'board-stage',
         isToroidal ? 'is-toroidal' : '',
@@ -499,6 +506,7 @@ export function Board({
             showThreats={showThreats}
             showEnemyIntent={showEnemyIntent}
           />
+          {fxRef && <FxLayer ref={fxRef} speedMode={speedMode} shakeTargetRef={boardStageRef} />}
         </div>
 
         {/* File labels (left → right) */}

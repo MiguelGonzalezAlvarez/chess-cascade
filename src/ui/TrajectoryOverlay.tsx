@@ -258,13 +258,18 @@ export function TrajectoryOverlay({
           const { from, to } = state.enemyIntent.move;
           const a = coordToCenter(from, rows);
           const b = coordToCenter(to, rows);
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const len = Math.hypot(dx, dy) || 1;
+          const endX = len > 28 ? b.x - (dx / len) * 22 : b.x;
+          const endY = len > 28 ? b.y - (dy / len) * 22 : b.y;
           return (
             <g opacity={preview ? 0.38 : 0.85}>
               <line
                 x1={a.x}
                 y1={a.y}
-                x2={b.x}
-                y2={b.y}
+                x2={endX}
+                y2={endY}
                 stroke="#fb7185"
                 strokeWidth="5"
                 strokeDasharray="11 8"
