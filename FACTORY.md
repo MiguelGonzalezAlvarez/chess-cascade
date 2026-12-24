@@ -57,3 +57,22 @@ Every PR must include:
    - `npm run build`
 3. Explicit verification by `reviewer` against `AGENTS.md` invariants (zero DOM in `src/core/` & `src/data/`, pure `simulateMove`, deterministic RNG, safety caps, no poker/`chips × mult`).
 4. For UI PRs, headless browser screenshot inspection before merge.
+
+## 6. Factory PR Log & Lessons Learned
+
+| PR | Branch | Scope | Author | Merge Commit | Linked Issues |
+| --- | --- | --- | --- | --- | --- |
+| `#39` | `feat/m1-core-engine` | M1 headless core, coords, PRNG, moves, threats, AI, tests | `core-architect` | `e00f1af` | Epic `#1`, `#7`–`#13` |
+| `#40` | `feat/m4-run-data-promotions` | M4 `src/data/*` catalogs, `run.ts`, `promotion.ts`, tests | `run-data-dev` | `0f2f365` | `#25`, `#26`, `#28` |
+| `#41` | `feat/m6-audio-juice` | M6 Web Audio synth, hitstop/shake timing, `FxLayer` | `juice-dev` | `b0b724c` | `#35`, `#36`, `#37` |
+| `#42` | `feat/m3-m5-synergies-bosses` | M3 geometric mutations, M5 tiles/bosses, check rewards | `synergy-dev` | `2fce7ca` | `#18`–`#24`, `#27`, `#30`–`#33` |
+| `#43` | `feat/m2-ui-preview` | M2 dark geometric tactile board, SVG pieces, preview overlay | `ui-dev` | `12882f2` | `#14`–`#17` |
+| *(final)* | `feat/full-mvp-integration` | End-to-end M1–M6 wiring, mutant effects, tests & docs | `core-architect` | *pending* | `#29`, `#34`, `#38` |
+
+### Key Lessons Captured
+
+1. **Freeze core contracts early**: Designing `src/core/types.ts` for all 6 milestones upfront allowed 4 parallel workers (`synergy-dev`, `run-data-dev`, `ui-dev`, `juice-dev`) to merge PRs `#40`–`#43` with zero merge conflicts.
+2. **Isolate mutations from default tests**: Exposing `registerCoreMutations()` separately kept M1's isolated registry tests deterministic while enabling full synergies at app bootstrap.
+3. **Track secondary chain kills via `WeakMap<HookContext, string[]>`**: Avoided breaking `MutationHooks` signatures while ensuring `SimulationResult.destroyedIds` reflects secondary Pin Bomb / explosion kills for preview crosshairs.
+4. **Separate review worktrees & real browser QA**: Running `reviewer` in detached worktrees caught subtle visual/API details (e.g., `enemyIntent` arrow tip length, GitHub Pages repo enablement) without disturbing author branches.
+5. **Enforce purity with automated tests**: Checking `src/core/` and `src/data/` for forbidden imports/globals (`react`, `window`, `document`, `AudioContext`, `Math.random`) guarantees the headless architecture stays intact across every PR.

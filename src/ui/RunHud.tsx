@@ -13,7 +13,7 @@ import {
 import { getPieceById } from '../core';
 import { toAlgebraic } from '../core/coords';
 import type { EncounterDef, GameState } from '../core/types';
-import { BOSS_UI_META, MUTATION_UI_META, PIECE_UI_META } from './demoEncounters';
+import { BOSS_CATALOG, MUTATION_CATALOG, PIECE_CATALOG } from '../data';
 import type { ChainLogItem, SpeedMode } from './useEventPlayer';
 
 interface RunHudLeftProps {
@@ -107,12 +107,12 @@ export function RunHudLeft({ state, encounter, roomIndex, totalRooms }: RunHudLe
         ) : (
           <div className="mutation-list">
             {state.activeMutations.map((id) => {
-              const meta = MUTATION_UI_META[id];
+              const meta = MUTATION_CATALOG[id as keyof typeof MUTATION_CATALOG];
               return (
-                <div key={id} className="mutation-chip" title={meta?.desc}>
+                <div key={id} className="mutation-chip" title={meta?.description}>
                   <div>
                     <strong>{meta?.name ?? id}</strong>
-                    {meta && <small>{meta.desc}</small>}
+                    {meta && <small>{meta.description}</small>}
                   </div>
                 </div>
               );
@@ -135,10 +135,10 @@ export function BossBanner({ state }: BossBannerProps) {
       <ShieldAlert size={18} color="#2dd4bf" style={{ flexShrink: 0 }} aria-hidden="true" />
       <div>
         {state.activeBosses.map((bossId) => {
-          const meta = BOSS_UI_META[bossId];
+          const meta = BOSS_CATALOG[bossId];
           return (
             <div key={bossId}>
-              <strong>{meta.label}:</strong> {meta.desc}
+              <strong>{meta.name}:</strong> {meta.description}
             </div>
           );
         })}
@@ -274,7 +274,7 @@ export function RunHudRight({ state, chainLog, activeEventIndex, isPlaying }: Ru
         {state.enemyIntent && intentPiece ? (
           <div className="enemy-intent-box">
             <div>
-              <strong>{PIECE_UI_META[intentPiece.kind].label}</strong>
+              <strong>{PIECE_CATALOG[intentPiece.kind].name}</strong>
               <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
                 {INTENT_REASON_LABEL[state.enemyIntent.reason] ?? state.enemyIntent.reason}
               </div>

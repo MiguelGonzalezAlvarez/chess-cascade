@@ -15,6 +15,12 @@ import {
   getPromotionRow,
   PROMOTION_OPTIONS,
 } from './moves';
+import {
+  applyMutantArrivalEffects,
+  applyMutantPromotion,
+  handleCrystalQueenCaptureLimit,
+  isMutantPromotionChoice,
+} from './promotion';
 import { nextRandom as prngNextRandom } from './rng';
 import { computeThreatMap, detectPins, getCheckingPieces } from './threats';
 import {
@@ -90,6 +96,7 @@ interface InternalHookContext extends HookContext {
 }
 
 const hookFlags = new WeakMap<HookContext, { capReached: boolean }>();
+const hookDestroyedIds = new WeakMap<HookContext, string[]>();
 
 function getHookCapReached(ctx: HookContext): boolean {
   return hookFlags.get(ctx)?.capReached ?? false;
@@ -236,7 +243,8 @@ export function destroyPieceWithHooks(
 
   const at: Coord = { ...target.pos };
   ctx.state = removePiece(ctx.state, pieceId);
-  destroyedIds?.push(pieceId);
+  const trackedDestroyedIds = destroyedIds ?? hookDestroyedIds.get(ctx);
+  trackedDestroyedIds?.push(pieceId);
 
   ctx.state = {
     ...ctx.state,
@@ -404,6 +412,7 @@ function runPlayerMoveInternal(
   const capturedIds: string[] = [];
   const destroyedIds: string[] = [];
   const mirrorCaptures: { piece: Piece; at: Coord }[] = [];
+  hookDestroyedIds.set(ctx, destroyedIds);
 
   // Decrement player move counter.
   ctx.state = {
@@ -538,6 +547,32 @@ function runPlayerMoveInternal(
         }
       : { dx: Math.sign(move.to.col - move.from.col), dy: Math.sign(move.to.row - move.from.row) };
     applyTileEffectOnEnter(ctx, move.pieceId, move.to, moveDir, tileCallbacks);
+
+    // Mutant landing effects (electric_knight zap field & false_king taunt pull).
+    const landedMover = getPieceById(ctx.state, move.pieceId);
+    if (
+      landedMover &&
+      (landedMover.kind === 'electric_knight' || landedMover.kind === 'false_king')
+    ) {
+      const arrival = applyMutantArrivalEffects(ctx.state, landedMover, landedMover.pos);
+      ctx.state = arrival.state;
+      for (const ev of arrival.events) {
+        ctx.emit(ev);
+      }
+    }
+  }
+
+  // Crystal Queen capture limit: shatters after 2 captures.
+  const crystalMover = getPieceById(ctx.state, move.pieceId);
+  if (crystalMover?.kind === 'crystal_queen' && capturedIds.length > 0) {
+    const shatterResult = handleCrystalQueenCaptureLimit(ctx.state, move.pieceId);
+    ctx.state = shatterResult.state;
+    if (shatterResult.shattered) {
+      destroyedIds.push(move.pieceId);
+    }
+    for (const ev of shatterResult.events) {
+      ctx.emit(ev);
+    }
   }
 
   // Resolve Mirror boss spawns after the attacker has vacated its origin square.
@@ -737,20 +772,28 @@ export function applyPromotion(
   }
 
   const fromKind = piece.kind;
-  ctx.state = updatePiece(ctx.state, pieceId, { kind: toKind });
-  ctx.state = {
-    ...ctx.state,
-    status: 'playing',
-    pendingPromotion: undefined,
-  };
+  if (isMutantPromotionChoice(toKind)) {
+    const mutantPromo = applyMutantPromotion(ctx.state, piece.pos, toKind);
+    ctx.state = mutantPromo.state;
+    for (const ev of mutantPromo.events) {
+      ctx.emit(ev);
+    }
+  } else {
+    ctx.state = updatePiece(ctx.state, pieceId, { kind: toKind });
+    ctx.state = {
+      ...ctx.state,
+      status: 'playing',
+      pendingPromotion: undefined,
+    };
 
-  ctx.emit({
-    type: 'PROMOTION_APPLIED',
-    pieceId,
-    fromKind,
-    toKind,
-    at: { ...piece.pos },
-  });
+    ctx.emit({
+      type: 'PROMOTION_APPLIED',
+      pieceId,
+      fromKind,
+      toKind,
+      at: { ...piece.pos },
+    });
+  }
 
   const promoted = getPieceById(ctx.state, pieceId);
   if (promoted) {

@@ -1,21 +1,51 @@
-import { ArrowRight, Crown, Play, RotateCcw, Sparkles, Trophy, Zap } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRight,
+  Crown,
+  FlaskConical,
+  Play,
+  RotateCcw,
+  Sparkles,
+  Trophy,
+  Zap,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isMuted as isSynthMuted, setMuted as setSynthMuted, unlockAudio } from './audio/synth';
+import {
+  advanceToNextRoom,
   applyPromotion,
+  applyReward,
+  completeRoom,
+  computeEnemyTurn,
   computeThreatMap,
+  createRun,
   detectPins,
   executeEnemyTurn,
   executeMove,
+  generateRewardOptions,
+  getCurrentEncounter,
   getLegalMoves,
+  loadRoomGameState,
+  ROOMS_PER_ACT,
   simulateMove,
+  TOTAL_ACTS,
 } from './core';
 import { coordKey } from './core/coords';
-import type { CandidateMove, Coord, GameState, PieceKind, RewardOption } from './core/types';
+import type {
+  CandidateMove,
+  Coord,
+  EncounterDef,
+  GameState,
+  PieceKind,
+  RewardOption,
+  RunState,
+} from './core/types';
 import { Board } from './ui/Board';
 import { buildDemoState, DEMO_ENCOUNTERS, DEMO_REWARDS } from './ui/demoEncounters';
+import type { FxLayerHandle } from './ui/fx';
 import {
-  getMuteState,
-  registerShakeHandler,
+  registerFxHandler,
+  registerMuteSink,
+  setMuteState,
   subscribeMuteState,
   toggleMuteState,
 } from './ui/fxBridge';
@@ -26,52 +56,106 @@ import { BossBanner, ControlBar, RunHudLeft, RunHudRight } from './ui/RunHud';
 import { useEventPlayer } from './ui/useEventPlayer';
 
 type ScreenMode = 'title' | 'playing' | 'reward' | 'run_victory';
+type PlayMode = 'campaign' | 'lab';
+
+const DEFAULT_SHOWCASE_MUTATIONS: readonly string[] = ['billiard', 'xray', 'pin_bomb'];
+
+function withEnemyIntent(state: GameState): GameState {
+  if (state.status !== 'playing') return state;
+  return { ...state, enemyIntent: computeEnemyTurn(state) };
+}
+
+function makeFreshSeed(): number {
+  const perfNow = typeof performance !== 'undefined' ? Math.floor(performance.now() * 1000) : 0;
+  return (Date.now() ^ perfNow) >>> 0 || 202601;
+}
 
 export function App() {
   const [screen, setScreen] = useState<ScreenMode>('title');
-  const [roomIndex, setRoomIndex] = useState(0);
-  const [activeMutations, setActiveMutations] = useState<readonly string[]>([]);
-  const [carryGold, setCarryGold] = useState(10);
-  const [gameState, setGameState] = useState<GameState>(() => buildDemoState(0));
+  const [playMode, setPlayMode] = useState<PlayMode>('campaign');
+  const [runState, setRunState] = useState<RunState>(() => createRun(202601));
+  const [rewardOptions, setRewardOptions] = useState<readonly RewardOption[]>([]);
+
+  // Lab / Showcase mode state
+  const [labIndex, setLabIndex] = useState(0);
+  const [labMutations, setLabMutations] = useState<readonly string[]>(DEFAULT_SHOWCASE_MUTATIONS);
+  const [labGold, setLabGold] = useState(15);
+
+  const [gameState, setGameState] = useState<GameState>(() =>
+    withEnemyIntent(loadRoomGameState(createRun(202601))),
+  );
   const [history, setHistory] = useState<readonly GameState[]>([]);
   const [selectedPieceId, setSelectedPieceId] = useState<string | null>(null);
   const [hoveredDest, setHoveredDest] = useState<Coord | null>(null);
   const [showThreats, setShowThreats] = useState(true);
-  const [isMuted, setIsMuted] = useState<boolean>(() => getMuteState());
-  const [isShaking, setIsShaking] = useState(false);
+  const [isMuted, setIsMuted] = useState<boolean>(() => isSynthMuted());
 
-  const shakeTimerRef = useRef<number | null>(null);
+  const fxRef = useRef<FxLayerHandle | null>(null);
   const stateRef = useRef<GameState>(gameState);
   stateRef.current = gameState;
 
   const player = useEventPlayer('1x');
-  const currentBundle = DEMO_ENCOUNTERS[roomIndex] ?? DEMO_ENCOUNTERS[0];
-  const nextBundle = DEMO_ENCOUNTERS[roomIndex + 1];
 
+  // Wire Web Audio mute sink and unlock audio on first user gesture.
   useEffect(() => {
-    return subscribeMuteState(setIsMuted);
+    setMuteState(isSynthMuted());
+    registerMuteSink(setSynthMuted);
+    const unsubscribeMute = subscribeMuteState(setIsMuted);
+
+    const handleUnlock = () => {
+      unlockAudio();
+    };
+    window.addEventListener('pointerdown', handleUnlock, { once: true, passive: true });
+    window.addEventListener('keydown', handleUnlock, { once: true, passive: true });
+
+    return () => {
+      registerMuteSink(null);
+      unsubscribeMute();
+      window.removeEventListener('pointerdown', handleUnlock);
+      window.removeEventListener('keydown', handleUnlock);
+    };
   }, []);
 
+  // Wire M6 FxLayer (Web Audio ascending pitch + Canvas particles + popups + shake).
   useEffect(() => {
-    return registerShakeHandler(() => {
-      setIsShaking(true);
-      if (shakeTimerRef.current !== null) {
-        window.clearTimeout(shakeTimerRef.current);
-      }
-      shakeTimerRef.current = window.setTimeout(() => {
-        setIsShaking(false);
-        shakeTimerRef.current = null;
-      }, 240);
+    return registerFxHandler((event, chainIndex, total) => {
+      const fx = fxRef.current;
+      if (!fx) return;
+      const { cols, rows } = stateRef.current.config;
+      const shell = document.querySelector('.board-grid-shell');
+      const rect = shell?.getBoundingClientRect();
+      const width = rect?.width ?? 420;
+      const height = rect?.height ?? 420;
+      fx.emitForEvent(event, chainIndex, total, (coord) => ({
+        x: ((coord.col + 0.5) / cols) * width,
+        y: ((rows - 1 - coord.row + 0.5) / rows) * height,
+      }));
     });
   }, []);
 
-  useEffect(() => {
-    return () => {
-      if (shakeTimerRef.current !== null) {
-        window.clearTimeout(shakeTimerRef.current);
-      }
-    };
-  }, []);
+  const currentEncounter: EncounterDef | null = useMemo(() => {
+    if (playMode === 'lab') {
+      return (DEMO_ENCOUNTERS[labIndex] ?? DEMO_ENCOUNTERS[0])?.encounter ?? null;
+    }
+    try {
+      return getCurrentEncounter(runState);
+    } catch {
+      return null;
+    }
+  }, [playMode, labIndex, runState]);
+
+  const currentSubtitle = useMemo(() => {
+    if (playMode === 'lab') {
+      return (
+        (DEMO_ENCOUNTERS[labIndex] ?? DEMO_ENCOUNTERS[0])?.subtitle ??
+        'Laboratorio de sinergias geométricas.'
+      );
+    }
+    if (!currentEncounter) return '';
+    return currentEncounter.isBoss
+      ? 'Sala de Jefe · Adapta tu geometría a la física de la arena.'
+      : `Acto ${currentEncounter.act} · Completa el objetivo en ${currentEncounter.moveLimit} movimientos.`;
+  }, [playMode, labIndex, currentEncounter]);
 
   const legalMoves = useMemo(() => {
     if (!selectedPieceId || gameState.status !== 'playing' || player.isPlaying) return [];
@@ -89,7 +173,10 @@ export function App() {
     if (!hoveredMove || gameState.status !== 'playing' || player.isPlaying) return null;
     try {
       return simulateMove(gameState, hoveredMove);
-    } catch {
+    } catch (err) {
+      if (import.meta.env.DEV) {
+        console.warn('simulateMove preview error:', err);
+      }
       return null;
     }
   }, [gameState, hoveredMove, player.isPlaying]);
@@ -97,24 +184,48 @@ export function App() {
   const enemyThreatMap = useMemo(() => computeThreatMap(gameState, 'enemy'), [gameState]);
   const pins = useMemo(() => detectPins(gameState, 'player'), [gameState]);
 
-  const loadRoom = useCallback(
+  const resetBoardUi = useCallback(() => {
+    fxRef.current?.clear();
+    setHistory([]);
+    setSelectedPieceId(null);
+    setHoveredDest(null);
+  }, []);
+
+  const startCampaign = useCallback(
+    (seed = makeFreshSeed()) => {
+      player.stop();
+      player.clearLog();
+      resetBoardUi();
+      const freshRun = createRun(seed, { startingGold: 10 });
+      const freshGame = withEnemyIntent(loadRoomGameState(freshRun));
+      setPlayMode('campaign');
+      setRunState(freshRun);
+      setRewardOptions([]);
+      setGameState(freshGame);
+      setScreen('playing');
+    },
+    [player, resetBoardUi],
+  );
+
+  const loadLabRoom = useCallback(
     (index: number, opts?: { readonly gold?: number; readonly mutations?: readonly string[] }) => {
       player.stop();
       player.clearLog();
-      const nextGold = opts?.gold ?? carryGold;
-      const nextMutations = opts?.mutations ?? activeMutations;
+      resetBoardUi();
+      const nextGold = opts?.gold ?? labGold;
+      const nextMutations = opts?.mutations ?? labMutations;
       const fresh = buildDemoState(index, {
         carryGold: nextGold,
         activeMutations: nextMutations,
       });
-      setRoomIndex(index);
+      setPlayMode('lab');
+      setLabIndex(index);
+      setLabGold(nextGold);
+      setLabMutations(nextMutations);
       setGameState(fresh);
-      setHistory([]);
-      setSelectedPieceId(null);
-      setHoveredDest(null);
       setScreen('playing');
     },
-    [activeMutations, carryGold, player],
+    [labGold, labMutations, player, resetBoardUi],
   );
 
   const runEnemyTurnIfNeeded = useCallback(
@@ -133,6 +244,7 @@ export function App() {
   const handleExecuteMove = useCallback(
     (move: CandidateMove) => {
       if (player.isPlaying || gameState.status !== 'playing') return;
+      unlockAudio();
       setHistory((prev) => [...prev, gameState]);
       setSelectedPieceId(null);
       setHoveredDest(null);
@@ -168,6 +280,7 @@ export function App() {
     const previous = history[history.length - 1];
     if (!previous) return;
     player.stop();
+    fxRef.current?.clear();
     setHistory((prev) => prev.slice(0, -1));
     setGameState(previous);
     setSelectedPieceId(null);
@@ -175,41 +288,106 @@ export function App() {
   }, [history, player]);
 
   const handleResetRoom = useCallback(() => {
-    loadRoom(roomIndex, { gold: carryGold, mutations: activeMutations });
-  }, [activeMutations, carryGold, loadRoom, roomIndex]);
+    if (playMode === 'lab') {
+      loadLabRoom(labIndex, { gold: labGold, mutations: labMutations });
+      return;
+    }
+    player.stop();
+    player.clearLog();
+    resetBoardUi();
+    const restarted = withEnemyIntent(loadRoomGameState(runState));
+    setGameState(restarted);
+    setScreen('playing');
+  }, [playMode, labIndex, labGold, labMutations, loadLabRoom, player, resetBoardUi, runState]);
 
   const handleRoomVictoryProceed = useCallback(() => {
-    setCarryGold(gameState.gold);
-    if (roomIndex + 1 < DEMO_ENCOUNTERS.length) {
-      setScreen('reward');
-    } else {
-      setScreen('run_victory');
+    if (playMode === 'lab') {
+      setLabGold(gameState.gold);
+      if (labIndex + 1 < DEMO_ENCOUNTERS.length) {
+        setRewardOptions(DEMO_REWARDS);
+        setScreen('reward');
+      } else {
+        setScreen('run_victory');
+      }
+      return;
     }
-  }, [gameState.gold, roomIndex]);
+
+    const completed = completeRoom(runState, gameState);
+    setRunState(completed);
+    if (completed.status === 'victory') {
+      setScreen('run_victory');
+      return;
+    }
+    const options = generateRewardOptions(completed);
+    setRewardOptions(options);
+    setScreen('reward');
+  }, [playMode, gameState, labIndex, runState]);
 
   const handlePickReward = useCallback(
     (option: RewardOption) => {
-      let nextGold = Math.max(0, carryGold - option.cost);
-      let nextMutations = activeMutations;
-      if (option.kind === 'gold') {
-        nextGold += option.amount;
-      } else if (option.kind === 'mutation' && !nextMutations.includes(option.mutationId)) {
-        nextMutations = [...nextMutations, option.mutationId];
+      if (playMode === 'lab') {
+        let nextGold = Math.max(0, labGold - option.cost);
+        let nextMutations = labMutations;
+        if (option.kind === 'gold') {
+          nextGold += option.amount;
+        } else if (option.kind === 'mutation' && !nextMutations.includes(option.mutationId)) {
+          nextMutations = [...nextMutations, option.mutationId];
+        }
+        loadLabRoom(labIndex + 1, { gold: nextGold, mutations: nextMutations });
+        return;
       }
-      setCarryGold(nextGold);
-      setActiveMutations(nextMutations);
-      loadRoom(roomIndex + 1, { gold: nextGold, mutations: nextMutations });
+
+      const rewarded = applyReward(runState, option.id, rewardOptions);
+      const advanced = advanceToNextRoom(rewarded);
+      player.stop();
+      player.clearLog();
+      resetBoardUi();
+      setRunState(advanced);
+      setRewardOptions([]);
+      setGameState(withEnemyIntent(loadRoomGameState(advanced)));
+      setScreen('playing');
     },
-    [activeMutations, carryGold, loadRoom, roomIndex],
+    [
+      playMode,
+      labGold,
+      labMutations,
+      labIndex,
+      loadLabRoom,
+      runState,
+      rewardOptions,
+      player,
+      resetBoardUi,
+    ],
   );
 
   const handleSkipReward = useCallback(() => {
-    loadRoom(roomIndex + 1, { gold: carryGold, mutations: activeMutations });
-  }, [activeMutations, carryGold, loadRoom, roomIndex]);
+    if (playMode === 'lab') {
+      loadLabRoom(labIndex + 1, { gold: labGold, mutations: labMutations });
+      return;
+    }
+    const advanced = advanceToNextRoom(runState);
+    player.stop();
+    player.clearLog();
+    resetBoardUi();
+    setRunState(advanced);
+    setRewardOptions([]);
+    setGameState(withEnemyIntent(loadRoomGameState(advanced)));
+    setScreen('playing');
+  }, [playMode, labGold, labMutations, labIndex, loadLabRoom, runState, player, resetBoardUi]);
 
-  if (!currentBundle) return null;
+  const nextRoomName = useMemo(() => {
+    if (playMode === 'lab') {
+      return DEMO_ENCOUNTERS[labIndex + 1]?.encounter.name ?? 'Siguiente arena';
+    }
+    return `Acto ${runState.act} · Próxima sala`;
+  }, [playMode, labIndex, runState.act]);
+
+  if (!currentEncounter) return null;
 
   const isLocked = player.isPlaying || gameState.status !== 'playing';
+  const totalRoomsInHud = playMode === 'lab' ? DEMO_ENCOUNTERS.length : TOTAL_ACTS * ROOMS_PER_ACT;
+  const roomIndexInHud =
+    playMode === 'lab' ? labIndex : (runState.act - 1) * ROOMS_PER_ACT + runState.roomIndex;
 
   return (
     <div className="app-root">
@@ -220,6 +398,7 @@ export function App() {
           className="brand"
           onClick={() => {
             player.stop();
+            fxRef.current?.clear();
             setScreen('title');
           }}
         >
@@ -237,8 +416,13 @@ export function App() {
         </button>
 
         <div className="topbar-meta">
-          <span className="pill pill-cyan pill-desktop-only">Motor Determinista</span>
-          {screen === 'playing' && <span className="pill">{currentBundle.encounter.name}</span>}
+          {playMode === 'campaign' && screen !== 'title' && (
+            <span className="pill pill-cyan pill-desktop-only">Seed #{runState.seed}</span>
+          )}
+          {playMode === 'lab' && screen !== 'title' && (
+            <span className="pill pill-amber pill-desktop-only">Laboratorio</span>
+          )}
+          {screen === 'playing' && <span className="pill">{currentEncounter.name}</span>}
         </div>
       </header>
 
@@ -288,8 +472,8 @@ export function App() {
                   aria-hidden="true"
                 />
                 <span>
-                  <strong>Cadenas deterministas:</strong> una sola cola de eventos ordenados
-                  controla la animación, la lógica y los topes de seguridad.
+                  <strong>Sinergias + audio procedural:</strong> Billar, Rayos X, Clavada Explosiva
+                  y sintetizador Web Audio ascendente por combo.
                 </span>
               </li>
               <li>
@@ -300,36 +484,40 @@ export function App() {
                   aria-hidden="true"
                 />
                 <span>
-                  <strong>Coronación mutante y jefes:</strong> evoluciona peones en piezas
-                  especiales y adapta tu estrategia a tableros dinámicos N×M.
+                  <strong>Campaña de 3 Actos:</strong> coronación mutante, draft entre salas y jefes
+                  con física de arena (gravedad, toroidal y espejo).
                 </span>
               </li>
             </ul>
 
-            <button
-              type="button"
-              className="btn btn-primary btn-lg"
-              onClick={() => {
-                setActiveMutations([]);
-                setCarryGold(10);
-                loadRoom(0, { gold: 10, mutations: [] });
-              }}
-            >
-              <Play size={18} aria-hidden="true" />
-              Jugar
-            </button>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-lg"
+                onClick={() => startCampaign()}
+              >
+                <Play size={18} aria-hidden="true" />
+                Nueva Run
+              </button>
+              <button
+                type="button"
+                className="btn btn-lg"
+                onClick={() => loadLabRoom(0, { gold: 15, mutations: DEFAULT_SHOWCASE_MUTATIONS })}
+              >
+                <FlaskConical size={18} aria-hidden="true" />
+                Laboratorio
+              </button>
+            </div>
 
-            <section className="title-rooms" aria-label="Elegir sala de demostración">
+            <section className="title-rooms" aria-label="Elegir arena de laboratorio">
               {DEMO_ENCOUNTERS.map((bundle, idx) => (
                 <button
                   key={bundle.encounter.id}
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => {
-                    setActiveMutations([]);
-                    setCarryGold(10);
-                    loadRoom(idx, { gold: 10, mutations: [] });
-                  }}
+                  onClick={() =>
+                    loadLabRoom(idx, { gold: 15, mutations: DEFAULT_SHOWCASE_MUTATIONS })
+                  }
                 >
                   {bundle.encounter.config.cols}×{bundle.encounter.config.rows} ·{' '}
                   {bundle.encounter.name}
@@ -345,9 +533,9 @@ export function App() {
         <main className="game-layout">
           <RunHudLeft
             state={gameState}
-            encounter={currentBundle.encounter}
-            roomIndex={roomIndex}
-            totalRooms={DEMO_ENCOUNTERS.length}
+            encounter={currentEncounter}
+            roomIndex={roomIndexInHud}
+            totalRooms={totalRoomsInHud}
           />
 
           <section className="board-column" aria-label="Tablero de juego">
@@ -364,7 +552,7 @@ export function App() {
                 </div>
               ) : (
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                  {currentBundle.subtitle}
+                  {currentSubtitle}
                 </span>
               )}
             </div>
@@ -379,8 +567,10 @@ export function App() {
               showThreats={showThreats}
               showEnemyIntent
               disabled={isLocked}
-              isShaking={isShaking}
+              isShaking={false}
               highlights={player.highlights}
+              fxRef={fxRef}
+              speedMode={player.speed}
               onSelectPiece={(id) => {
                 setSelectedPieceId(id);
                 setHoveredDest(null);
@@ -436,7 +626,7 @@ export function App() {
               ¡Victoria táctica!
             </h2>
             <p className="modal-desc">
-              Despejaste <strong>{currentBundle.encounter.name}</strong> en {gameState.turn}{' '}
+              Despejaste <strong>{currentEncounter.name}</strong> en {gameState.turn}{' '}
               {gameState.turn === 1 ? 'turno' : 'turnos'}.
             </p>
             <div className="modal-stats">
@@ -463,7 +653,9 @@ export function App() {
                 Repetir sala
               </button>
               <button type="button" className="btn btn-primary" onClick={handleRoomVictoryProceed}>
-                {nextBundle ? 'Elegir recompensa' : 'Finalizar run'}
+                {playMode === 'lab' && labIndex + 1 >= DEMO_ENCOUNTERS.length
+                  ? 'Finalizar laboratorio'
+                  : 'Elegir recompensa'}
                 <ArrowRight size={15} aria-hidden="true" />
               </button>
             </div>
@@ -523,11 +715,11 @@ export function App() {
       )}
 
       {/* Between-room Reward Draft */}
-      {screen === 'reward' && nextBundle && (
+      {screen === 'reward' && (
         <RewardDraft
-          gold={carryGold}
-          options={DEMO_REWARDS}
-          nextRoomName={nextBundle.encounter.name}
+          gold={playMode === 'lab' ? labGold : runState.gold}
+          options={rewardOptions}
+          nextRoomName={nextRoomName}
           onPick={handlePickReward}
           onSkip={handleSkipReward}
         />
@@ -545,31 +737,25 @@ export function App() {
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
               <Trophy size={26} color="#facc15" aria-hidden="true" />
               <p className="modal-eyebrow" style={{ color: 'var(--gold)', marginBottom: 0 }}>
-                Demo completada
+                {playMode === 'lab' ? 'Laboratorio completado' : 'Campaña completada'}
               </p>
             </div>
             <h2 id="run-win-title" className="modal-title">
               ¡Dominaste todas las arenas!
             </h2>
             <p className="modal-desc">
-              Has superado las salas de demostración de Chess Cascade con {carryGold} de oro y{' '}
-              {activeMutations.length} mutaciones equipadas.
+              Has superado {playMode === 'lab' ? 'todas las salas de demostración' : 'los 3 actos'}{' '}
+              de Chess Cascade con {playMode === 'lab' ? labGold : runState.gold} de oro y{' '}
+              {(playMode === 'lab' ? labMutations : runState.activeMutations).length} mutaciones
+              equipadas.
             </p>
             <div className="modal-actions">
               <button type="button" className="btn" onClick={() => setScreen('title')}>
                 Volver al inicio
               </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => {
-                  setActiveMutations([]);
-                  setCarryGold(10);
-                  loadRoom(0, { gold: 10, mutations: [] });
-                }}
-              >
+              <button type="button" className="btn btn-primary" onClick={() => startCampaign()}>
                 <Play size={15} aria-hidden="true" />
-                Nueva partida
+                Nueva Run
               </button>
             </div>
           </div>

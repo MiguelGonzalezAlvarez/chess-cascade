@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toAlgebraic } from '../core/coords';
 import type { Coord, GameEvent } from '../core/types';
+import { getComboEventDelayMs, getHitstopMs } from './fx/timing';
 import { notifyFxEvent, notifyShakeEvent } from './fxBridge';
 
 export type SpeedMode = '1x' | '2x' | 'instant';
@@ -200,45 +201,13 @@ export function describeGameEvent(event: GameEvent): {
   }
 }
 
-function getBaseDelayMs(event: GameEvent): number {
-  switch (event.type) {
-    case 'STEP':
-      return 85;
-    case 'MOVE_STARTED':
-      return 150;
-    case 'BOUNCE':
-    case 'WRAP_AROUND':
-    case 'PIERCE':
-      return 210;
-    case 'CAPTURE':
-    case 'PIECE_DESTROYED':
-      return 240;
-    case 'EXPLOSION':
-    case 'PIN_DETONATED':
-    case 'CHECK_TRIGGERED':
-    case 'CHECK_REWARD':
-      return 320;
-    case 'ENEMY_TURN_START':
-      return 140;
-    case 'GOLD_EARNED':
-      return 120;
-    case 'VICTORY':
-    case 'DEFEAT':
-      return 300;
-    default:
-      return 170;
-  }
-}
-
 /**
- * Progressive combo acceleration curve: consecutive events inside long chains
- * tighten smoothly down to 45% duration while staying readable.
+ * Delegates delay & hitstop calculation to the M6 timing module so long chains
+ * accelerate cleanly while key impacts stay punchy.
  */
 function computeEventDelay(event: GameEvent, chainIndex: number, speed: SpeedMode): number {
   if (speed === 'instant') return 0;
-  const speedMultiplier = speed === '2x' ? 0.52 : 1;
-  const acceleration = Math.max(0.45, 1 - chainIndex * 0.045);
-  return Math.max(35, Math.round(getBaseDelayMs(event) * speedMultiplier * acceleration));
+  return getComboEventDelayMs(event, chainIndex, speed) + getHitstopMs(event, speed);
 }
 
 function highlightsForEvent(event: GameEvent): EventVisualHighlights {
