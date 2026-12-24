@@ -11,7 +11,7 @@ import {
 import {
   getBaseRayModifiers,
   getPawnDirection,
-  getSlidingDirections,
+  getPieceSlidingDirections,
   isSlidingPiece,
   type MoveModifierResolver,
 } from './moves';
@@ -72,7 +72,7 @@ export function computeThreatMap(
     const toroidal = rayModifiers.toroidal;
 
     if (isSlidingPiece(piece.kind)) {
-      const dirs = getSlidingDirections(piece.kind);
+      const dirs = getPieceSlidingDirections(piece);
       const maxSteps = state.config.cols * state.config.rows;
       for (const dir of dirs) {
         let current: Coord = { ...piece.pos };
@@ -205,7 +205,7 @@ export function detectPins(state: GameState, attackingTeam: Team): PinInfo[] {
   const maxSteps = Math.max(state.config.cols, state.config.rows) * 2;
 
   for (const pinner of attackers) {
-    const dirs = getSlidingDirections(pinner.kind);
+    const dirs = getPieceSlidingDirections(pinner);
     for (const dir of dirs) {
       let current: Coord = { ...pinner.pos };
       const lineCoords: Coord[] = [{ ...pinner.pos }];
