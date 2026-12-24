@@ -78,19 +78,38 @@ interface InternalHookContext extends HookContext {
   capReached: boolean;
 }
 
+const hookFlags = new WeakMap<HookContext, { capReached: boolean }>();
+
+function getHookCapReached(ctx: HookContext): boolean {
+  return hookFlags.get(ctx)?.capReached ?? false;
+}
+
+function setHookCapReached(ctx: HookContext, reached: boolean): void {
+  const flags = hookFlags.get(ctx);
+  if (flags) {
+    flags.capReached = reached;
+  }
+}
+
 export function createHookContext(initialState: GameState, isDryRun: boolean): InternalHookContext {
   const events: GameEvent[] = [];
+  const flags = { capReached: false };
   const ctx: InternalHookContext = {
     state: cloneState(initialState),
     events,
     chainDepth: 0,
-    capReached: false,
+    get capReached() {
+      return flags.capReached;
+    },
+    set capReached(val: boolean) {
+      flags.capReached = val;
+    },
     isDryRun,
     emit(event: GameEvent): boolean {
-      if (ctx.capReached) return false;
+      if (flags.capReached) return false;
       const limit = ctx.state.safety.maxEventsPerTurn;
       if (ctx.state.eventCountThisTurn >= limit) {
-        ctx.capReached = true;
+        flags.capReached = true;
         events.push({
           type: 'CHAIN_CAP_REACHED',
           limit: 'maxEventsPerTurn',
@@ -111,6 +130,7 @@ export function createHookContext(initialState: GameState, isDryRun: boolean): I
       return step.value;
     },
   };
+  hookFlags.set(ctx, flags);
   return ctx;
 }
 
@@ -148,7 +168,7 @@ export function getAllTeamLegalMoves(state: GameState, team: 'player' | 'enemy')
 // ---------------------------------------------------------------------------
 
 export function awardGold(
-  ctx: InternalHookContext,
+  ctx: HookContext,
   amount: number,
   source: Extract<GameEvent, { type: 'GOLD_EARNED' }>['source'],
   at?: Coord,
@@ -173,7 +193,7 @@ export function awardGold(
 }
 
 export function destroyPieceWithHooks(
-  ctx: InternalHookContext,
+  ctx: HookContext,
   pieceId: string,
   cause: Extract<GameEvent, { type: 'PIECE_DESTROYED' }>['cause'],
   sourceId?: string,
@@ -183,8 +203,8 @@ export function destroyPieceWithHooks(
   if (!target) return false;
 
   if (ctx.chainDepth >= ctx.state.safety.maxChainDepth) {
-    if (!ctx.capReached) {
-      ctx.capReached = true;
+    if (!getHookCapReached(ctx)) {
+      setHookCapReached(ctx, true);
       ctx.events.push({
         type: 'CHAIN_CAP_REACHED',
         limit: 'maxChainDepth',
@@ -236,7 +256,7 @@ export function destroyPieceWithHooks(
   try {
     for (const def of getActiveMutations(ctx.state)) {
       def.hooks.onPieceDestroyed?.(ctx, target, cause, sourceId);
-      if (ctx.capReached) break;
+      if (getHookCapReached(ctx)) break;
     }
   } finally {
     ctx.chainDepth -= 1;
