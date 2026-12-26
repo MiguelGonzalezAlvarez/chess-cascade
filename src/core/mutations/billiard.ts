@@ -17,10 +17,12 @@ export function createBilliardMutation(maxBounces = BILLIARD_MAX_BOUNCES): Mutat
     hooks: {
       onCalculateLegalMoves(ctx, piece, modifiers) {
         if (piece.team !== 'player' || !isSlidingPiece(piece.kind)) return;
-        const capped = Math.max(0, Math.min(maxBounces, ctx.state.safety.maxBounces));
+        const bonus = Math.max(0, maxBounces);
+        const stacked = Math.max(0, modifiers.rayModifiers.maxBounces + bonus);
+        const capped = Math.min(stacked, ctx.state.safety.maxBounces);
         modifiers.rayModifiers = {
           ...modifiers.rayModifiers,
-          maxBounces: Math.max(modifiers.rayModifiers.maxBounces, capped),
+          maxBounces: capped,
         };
       },
       onAfterMove(ctx, move, piece) {

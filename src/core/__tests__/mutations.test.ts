@@ -267,6 +267,114 @@ describe('Rayos X — Ataque de Eco (#20) + combined Billar', () => {
     expect(hitAll?.pierceIds).toEqual(['e1', 'e2']);
     expect(hitAll?.captureIds).toEqual(['e1', 'e2', 'e3']);
   });
+
+  it('scales billiard bounces when stacked (1 stack < 2 stacks), clamps to safety.maxBounces, and matches simulateMove/executeMove', () => {
+    registerCoreMutations();
+    const basePieces = [
+      createPiece({ id: 'pk', kind: 'king', team: 'player', col: 2, row: 1 }),
+      createPiece({ id: 'pb', kind: 'bishop', team: 'player', col: 3, row: 2 }),
+      createPiece({ id: 'ek', kind: 'king', team: 'enemy', col: 6, row: 5 }),
+    ];
+
+    const oneStack = createInitialState({
+      config: { cols: 7, rows: 6 },
+      activeMutations: ['billiard'],
+      pieces: basePieces,
+    });
+    const twoStacks = createInitialState({
+      config: { cols: 7, rows: 6 },
+      activeMutations: ['billiard', 'billiard'],
+      pieces: basePieces,
+    });
+    const capped = createInitialState({
+      config: { cols: 7, rows: 6 },
+      activeMutations: ['billiard', 'billiard'],
+      safety: { maxBounces: 3 },
+      pieces: basePieces,
+    });
+
+    const maxOne = Math.max(0, ...getLegalMoves(oneStack, 'pb').map((m) => m.bounces));
+    const maxTwo = Math.max(0, ...getLegalMoves(twoStacks, 'pb').map((m) => m.bounces));
+    const maxCapped = Math.max(0, ...getLegalMoves(capped, 'pb').map((m) => m.bounces));
+
+    expect(maxOne).toBe(BILLIARD_MAX_BOUNCES);
+    expect(maxTwo).toBeGreaterThan(maxOne);
+    expect(maxTwo).toBeLessThanOrEqual(BILLIARD_MAX_BOUNCES * 2);
+    expect(maxCapped).toBe(3);
+
+    const deepBounceMove = getLegalMoves(twoStacks, 'pb').find(
+      (m) => m.bounces > BILLIARD_MAX_BOUNCES,
+    );
+    expect(deepBounceMove).toBeDefined();
+    if (!deepBounceMove) return;
+
+    const frozen = deepFreeze(twoStacks) as GameState;
+    const sim = simulateMove(frozen, deepBounceMove);
+    const exec = executeMove(twoStacks, deepBounceMove);
+    expect(sim.events).toEqual(exec.events);
+    expect(getPieceById(sim.previewState, 'pb')?.pos).toEqual(getPieceById(exec.state, 'pb')?.pos);
+    expect(getPieceById(twoStacks, 'pb')?.pos).toEqual({ col: 3, row: 2 });
+  });
+
+  it('scales xray pierce count when stacked (1 stack < 2 stacks), clamps to safety.maxChainDepth, and matches simulateMove/executeMove', () => {
+    registerCoreMutations();
+    const basePieces = [
+      createPiece({ id: 'pk', kind: 'king', team: 'player', col: 0, row: 0 }),
+      createPiece({ id: 'pr', kind: 'rook', team: 'player', col: 0, row: 3 }),
+      createPiece({ id: 'e1', kind: 'pawn', team: 'enemy', col: 1, row: 3 }),
+      createPiece({ id: 'e2', kind: 'pawn', team: 'enemy', col: 2, row: 3 }),
+      createPiece({ id: 'e3', kind: 'pawn', team: 'enemy', col: 3, row: 3 }),
+      createPiece({ id: 'ek', kind: 'king', team: 'enemy', col: 5, row: 5 }),
+    ];
+
+    const oneStack = createInitialState({
+      activeMutations: ['xray'],
+      pieces: basePieces,
+    });
+    const twoStacks = createInitialState({
+      activeMutations: ['xray', 'xray'],
+      pieces: basePieces,
+    });
+
+    const maxPierceOne = Math.max(
+      0,
+      ...getLegalMoves(oneStack, 'pr').map((m) => m.pierceIds.length),
+    );
+    const stackedMove = getLegalMoves(twoStacks, 'pr').find(
+      (m) => m.to.col === 3 && m.to.row === 3,
+    );
+
+    expect(maxPierceOne).toBe(1);
+    expect(stackedMove?.pierceIds).toEqual(['e1', 'e2']);
+    expect(stackedMove?.captureIds).toEqual(['e1', 'e2', 'e3']);
+    if (!stackedMove) return;
+
+    const frozen = deepFreeze(twoStacks) as GameState;
+    const sim = simulateMove(frozen, stackedMove);
+    const exec = executeMove(twoStacks, stackedMove);
+    expect(sim.events).toEqual(exec.events);
+    expect(getPieceById(sim.previewState, 'e1')).toBeUndefined();
+    expect(getPieceById(sim.previewState, 'e2')).toBeUndefined();
+    expect(getPieceById(sim.previewState, 'e3')).toBeUndefined();
+    expect(getPieceById(exec.state, 'e1')).toBeUndefined();
+    expect(getPieceById(exec.state, 'e2')).toBeUndefined();
+    expect(getPieceById(exec.state, 'e3')).toBeUndefined();
+    expect(getPieceById(twoStacks, 'e1')).toBeDefined();
+
+    // Verify safety.maxChainDepth clamps excessive custom pierce counts.
+    clearMutations();
+    registerMutation(createXrayMutation(999));
+    const clampedState = createInitialState({
+      activeMutations: ['xray'],
+      safety: { maxChainDepth: 1 },
+      pieces: basePieces,
+    });
+    const maxClampedPierce = Math.max(
+      0,
+      ...getLegalMoves(clampedState, 'pr').map((m) => m.pierceIds.length),
+    );
+    expect(maxClampedPierce).toBe(1);
+  });
 });
 
 describe('Pin Bomb — Clavada Explosiva (#21)', () => {

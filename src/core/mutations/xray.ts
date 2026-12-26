@@ -15,11 +15,17 @@ export function createXrayMutation(pierceCount = XRAY_PIERCE_COUNT): MutationDef
     description: `Las piezas deslizantes perforan hasta ${pierceCount} enemigo en su rayo.`,
     priority: 20,
     hooks: {
-      onCalculateLegalMoves(_ctx, piece, modifiers) {
+      onCalculateLegalMoves(ctx, piece, modifiers) {
         if (piece.team !== 'player' || !isSlidingPiece(piece.kind)) return;
+        const bonus = Math.max(0, pierceCount);
+        const maxPierce = Math.max(
+          0,
+          Math.min(ctx.state.safety.maxChainDepth, ctx.state.config.cols * ctx.state.config.rows),
+        );
+        const stacked = Math.max(0, modifiers.rayModifiers.pierceCount + bonus);
         modifiers.rayModifiers = {
           ...modifiers.rayModifiers,
-          pierceCount: Math.max(modifiers.rayModifiers.pierceCount, pierceCount),
+          pierceCount: Math.min(stacked, maxPierce),
         };
       },
       onAfterMove(ctx, move, piece) {
