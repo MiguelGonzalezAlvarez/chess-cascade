@@ -25,6 +25,7 @@ export interface CreateInitialStateOptions {
   readonly movesRemaining?: number;
   readonly gold?: number;
   readonly checkRewardsUsed?: number;
+  readonly altarRewardsUsed?: number;
   readonly safety?: Partial<SafetyLimits>;
   readonly rngState?: number;
   readonly roomObjective?: RoomObjective;
@@ -168,6 +169,7 @@ export function createInitialState(options: CreateInitialStateOptions): GameStat
     movesRemaining: options.movesRemaining ?? 12,
     gold: options.gold ?? 0,
     checkRewardsUsed: options.checkRewardsUsed ?? 0,
+    altarRewardsUsed: options.altarRewardsUsed ?? 0,
     status: 'playing',
     enemyIntent: null,
     safety,

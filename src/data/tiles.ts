@@ -16,13 +16,15 @@ export const TILE_CATALOG: Readonly<Record<TileKind, TileCatalogEntry>> = {
   altar: {
     kind: 'altar',
     name: 'Altar de Sacrificio',
-    description: 'Surge al sacrificar una pieza aliada; daña o destruye a los enemigos que entran.',
+    description:
+      'Surge al sacrificar una pieza aliada (+1 mov, +2 oro) y destruye a los enemigos que entran.',
     colorToken: '#a855f7',
   },
   electrified: {
     kind: 'electrified',
     name: 'Electrificada',
-    description: 'Descarga energía geométrica que daña o paraliza a las piezas enemigas.',
+    description:
+      'Aturde a las piezas enemigas que entran, agrieta armaduras y encadena rayos a rivales adyacentes.',
     colorToken: '#38bdf8',
   },
   burning: {

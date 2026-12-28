@@ -292,6 +292,7 @@ export type GameEvent =
         | 'golden_piece'
         | 'golden_tile'
         | 'check_reward'
+        | 'altar_sacrifice'
         | 'room_clear'
         | 'mutation';
       readonly at?: Coord;
@@ -347,6 +348,7 @@ export interface GameState {
   readonly movesRemaining: number;
   readonly gold: number;
   readonly checkRewardsUsed: number;
+  readonly altarRewardsUsed?: number;
   readonly status: GameStatus;
   readonly pendingPromotion?: PendingPromotion;
   readonly enemyIntent: EnemyIntent | null;
