@@ -11,7 +11,15 @@ import {
 } from './board';
 import { chebyshevDistance, getAdjacentCoords, isInBounds } from './coords';
 import { getPromotionRow } from './moves';
-import type { BoardConfig, Coord, GameEvent, GameState, MutantPieceKind, Piece } from './types';
+import type {
+  BoardConfig,
+  Coord,
+  GameEvent,
+  GameState,
+  HookContext,
+  MutantPieceKind,
+  Piece,
+} from './types';
 
 export const CRYSTAL_QUEEN_MAX_CAPTURES = 2;
 
@@ -179,6 +187,37 @@ export function applyMutantArrivalEffects(
 }
 
 /**
+ * Fires mutant arrival effects (`electric_knight` zap field or `false_king` taunt pull)
+ * inside a HookContext, bounded by `ctx.state.safety.maxChainDepth`.
+ */
+export function triggerMutantArrivalEffects(ctx: HookContext, pieceId: string, pos: Coord): void {
+  const piece = getPieceById(ctx.state, pieceId);
+  if (!piece || (piece.kind !== 'electric_knight' && piece.kind !== 'false_king')) {
+    return;
+  }
+
+  if (ctx.chainDepth >= ctx.state.safety.maxChainDepth) {
+    ctx.emit({
+      type: 'CHAIN_CAP_REACHED',
+      limit: 'maxChainDepth',
+      value: ctx.chainDepth,
+    });
+    return;
+  }
+
+  ctx.chainDepth += 1;
+  try {
+    const arrival = applyMutantArrivalEffects(ctx.state, piece, pos);
+    ctx.state = arrival.state;
+    for (const ev of arrival.events) {
+      ctx.emit(ev);
+    }
+  } finally {
+    ctx.chainDepth -= 1;
+  }
+}
+
+/**
  * Applies a mutant promotion to the piece located at `pos`, immediately triggering
  * mutant-specific arrival effects (electric field or false-king taunt pull).
  */
@@ -248,20 +287,26 @@ export function applyMutantPromotion(
 }
 
 /**
- * Increments a Crystal Queen's capture counter and shatters it once it reaches
- * its capture limit (`maxCaptures`, default 2).
+ * Increments a Crystal Queen's capture counter by `capturesDelta` and shatters it
+ * once it reaches its capture limit (`maxCaptures`, default 2).
  */
 export function handleCrystalQueenCaptureLimit(
   state: GameState,
   pieceId: string,
+  capturesDelta = 1,
 ): CrystalQueenCaptureResult {
   const piece = getPieceById(state, pieceId);
   if (piece?.kind !== 'crystal_queen') {
     return { state, events: [], shattered: false, capturesMade: 0 };
   }
 
+  const currentCaptures = getCrystalQueenCaptures(piece);
+  if (capturesDelta <= 0) {
+    return { state, events: [], shattered: false, capturesMade: currentCaptures };
+  }
+
   const maxCaptures = getCrystalQueenMaxCaptures(piece);
-  const capturesMade = getCrystalQueenCaptures(piece) + 1;
+  const capturesMade = currentCaptures + capturesDelta;
   const updatedTags = upsertTag(piece.tags, 'capturesMade', String(capturesMade));
 
   if (capturesMade >= maxCaptures) {

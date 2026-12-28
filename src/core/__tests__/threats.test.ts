@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createInitialState, createPiece } from '../board';
 import { coordKey } from '../coords';
+import { INHERITED_ROOK_VECTORS_TAG } from '../moves';
 import { computeThreatMap, detectPins, getCheckingPieces, isKingInCheck } from '../threats';
 
 describe('threats', () => {
@@ -62,5 +63,41 @@ describe('threats', () => {
       ],
     });
     expect(detectPins(unpinned, 'player')).toHaveLength(0);
+  });
+
+  it('detects orthogonal pins projected by vengeance-upgraded bishops', () => {
+    const state = createInitialState({
+      pieces: [
+        createPiece({
+          id: 'pb',
+          kind: 'bishop',
+          team: 'player',
+          col: 0,
+          row: 2,
+          tags: [INHERITED_ROOK_VECTORS_TAG],
+        }),
+        createPiece({ id: 'en', kind: 'knight', team: 'enemy', col: 2, row: 2 }),
+        createPiece({ id: 'ek', kind: 'king', team: 'enemy', col: 5, row: 2 }),
+      ],
+    });
+
+    const pins = detectPins(state, 'player');
+    expect(pins).toHaveLength(1);
+    expect(pins[0]).toMatchObject({
+      pinnerId: 'pb',
+      pinnedId: 'en',
+      targetId: 'ek',
+      direction: { dx: 1, dy: 0 },
+    });
+
+    // Standard bishop without the vengeance tag does not project orthogonal pins.
+    const plainState = createInitialState({
+      pieces: [
+        createPiece({ id: 'pb', kind: 'bishop', team: 'player', col: 0, row: 2 }),
+        createPiece({ id: 'en', kind: 'knight', team: 'enemy', col: 2, row: 2 }),
+        createPiece({ id: 'ek', kind: 'king', team: 'enemy', col: 5, row: 2 }),
+      ],
+    });
+    expect(detectPins(plainState, 'player')).toHaveLength(0);
   });
 });

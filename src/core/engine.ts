@@ -8,7 +8,7 @@ import {
   updatePiece,
 } from './board';
 import { applyActiveBossTurnEndEffects, handleMirrorSpawnOnCapture } from './bosses';
-import { coordKey, getAdjacentCoords, manhattanDistance } from './coords';
+import { coordKey, coordsEqual, getAdjacentCoords, manhattanDistance } from './coords';
 import {
   getAllLegalMoves,
   getLegalMovesForPiece,
@@ -16,10 +16,10 @@ import {
   PROMOTION_OPTIONS,
 } from './moves';
 import {
-  applyMutantArrivalEffects,
   applyMutantPromotion,
   handleCrystalQueenCaptureLimit,
   isMutantPromotionChoice,
+  triggerMutantArrivalEffects,
 } from './promotion';
 import { nextRandom as prngNextRandom } from './rng';
 import { computeThreatMap, detectPins, getCheckingPieces } from './threats';
@@ -549,23 +549,21 @@ function runPlayerMoveInternal(
     applyTileEffectOnEnter(ctx, move.pieceId, move.to, moveDir, tileCallbacks);
 
     // Mutant landing effects (electric_knight zap field & false_king taunt pull).
+    // Trampoline pushes already invoke triggerMutantArrivalEffects at the pushed square.
     const landedMover = getPieceById(ctx.state, move.pieceId);
-    if (
-      landedMover &&
-      (landedMover.kind === 'electric_knight' || landedMover.kind === 'false_king')
-    ) {
-      const arrival = applyMutantArrivalEffects(ctx.state, landedMover, landedMover.pos);
-      ctx.state = arrival.state;
-      for (const ev of arrival.events) {
-        ctx.emit(ev);
-      }
+    if (landedMover && coordsEqual(landedMover.pos, move.to)) {
+      triggerMutantArrivalEffects(ctx, move.pieceId, landedMover.pos);
     }
   }
 
-  // Crystal Queen capture limit: shatters after 2 captures.
+  // Crystal Queen capture limit: increments by actual enemies captured and shatters at maxCaptures.
   const crystalMover = getPieceById(ctx.state, move.pieceId);
   if (crystalMover?.kind === 'crystal_queen' && capturedIds.length > 0) {
-    const shatterResult = handleCrystalQueenCaptureLimit(ctx.state, move.pieceId);
+    const shatterResult = handleCrystalQueenCaptureLimit(
+      ctx.state,
+      move.pieceId,
+      capturedIds.length,
+    );
     ctx.state = shatterResult.state;
     if (shatterResult.shattered) {
       destroyedIds.push(move.pieceId);

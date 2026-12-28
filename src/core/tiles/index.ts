@@ -1,5 +1,6 @@
 import { getPieceAt, getPieceById, getTile, movePiece, setTile } from '../board';
 import { coordKey, isInBounds, stepWithBounce } from '../coords';
+import { triggerMutantArrivalEffects } from '../promotion';
 import type {
   Coord,
   GameEvent,
@@ -189,6 +190,7 @@ export function applyTileEffectOnEnter(
 
         ctx.chainDepth += 1;
         try {
+          triggerMutantArrivalEffects(ctx, piece.id, step.next);
           applyTileEffectOnEnter(ctx, piece.id, step.next, step.dir, callbacks);
         } finally {
           ctx.chainDepth -= 1;

@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createInitialState, createPiece, getPieceAt, getPieceById, getTile } from '../board';
+import { applyLateralGravity } from '../bosses';
+import { clearMutations, executeMove, getLegalMoves, registerMutation } from '../engine';
+import { createXrayMutation } from '../mutations';
+import { pistonMutation } from '../mutations/piston';
 import {
   applyMutantPromotion,
   CRYSTAL_QUEEN_MAX_CAPTURES,
@@ -9,7 +13,13 @@ import {
   handleCrystalQueenCaptureLimit,
   hasPawnReachedPromotionRank,
   PROMOTION_MUTANT_KINDS,
+  triggerMutantArrivalEffects,
 } from '../promotion';
+import type { GameEvent, HookContext } from '../types';
+
+afterEach(() => {
+  clearMutations();
+});
 
 describe('mutant promotions', () => {
   it('exposes the 3 mutant promotion options with localized metadata', () => {
@@ -167,5 +177,158 @@ describe('mutant promotions', () => {
     );
     // Original state unchanged.
     expect(getPieceAt(state, { col: 4, row: 5 })?.id).toBe('e_pull');
+  });
+
+  it('shatters crystal_queen on a multi-kill X-ray move counting all captures', () => {
+    registerMutation(createXrayMutation(1));
+    const state = createInitialState({
+      activeMutations: ['xray'],
+      pieces: [
+        createPiece({ id: 'pk', kind: 'king', team: 'player', col: 0, row: 5 }),
+        createPiece({
+          id: 'cq',
+          kind: 'crystal_queen',
+          team: 'player',
+          col: 0,
+          row: 2,
+          tags: ['crystal_queen', 'maxCaptures:2', 'capturesMade:0'],
+        }),
+        createPiece({ id: 'e1', kind: 'pawn', team: 'enemy', col: 2, row: 2 }),
+        createPiece({ id: 'e2', kind: 'pawn', team: 'enemy', col: 4, row: 2 }),
+        createPiece({ id: 'ek', kind: 'king', team: 'enemy', col: 5, row: 5 }),
+      ],
+    });
+
+    const move = getLegalMoves(state, 'cq').find((m) => m.to.col === 4 && m.to.row === 2);
+    expect(move).toBeDefined();
+    expect(move?.captureIds).toHaveLength(2);
+    if (!move) return;
+
+    const result = executeMove(state, move);
+    expect(getPieceById(result.state, 'e1')).toBeUndefined();
+    expect(getPieceById(result.state, 'e2')).toBeUndefined();
+    expect(getPieceById(result.state, 'cq')).toBeUndefined();
+    expect(
+      result.events.some(
+        (e) => e.type === 'PIECE_DESTROYED' && e.pieceId === 'cq' && e.cause === 'effect',
+      ),
+    ).toBe(true);
+  });
+
+  it('triggers electric_knight zap field when pushed by trampoline or piston', () => {
+    // Trampoline push: electric_knight moves (1,0) -> (2,2) trampoline, pushed to (3,3).
+    const trampState = createInitialState({
+      tiles: [{ coord: { col: 2, row: 2 }, kind: 'trampoline' }],
+      pieces: [
+        createPiece({ id: 'pk', kind: 'king', team: 'player', col: 0, row: 5 }),
+        createPiece({ id: 'ekn', kind: 'electric_knight', team: 'player', col: 1, row: 0 }),
+        createPiece({ id: 'ek', kind: 'king', team: 'enemy', col: 5, row: 5 }),
+      ],
+    });
+
+    const trampMove = getLegalMoves(trampState, 'ekn').find(
+      (m) => m.to.col === 2 && m.to.row === 2,
+    );
+    expect(trampMove).toBeDefined();
+    if (!trampMove) return;
+
+    const trampExec = executeMove(trampState, trampMove);
+    expect(getPieceById(trampExec.state, 'ekn')?.pos).toEqual({ col: 3, row: 3 });
+    expect(getTile(trampExec.state, { col: 2, row: 3 }).kind).toBe('electrified');
+    expect(getTile(trampExec.state, { col: 4, row: 3 }).kind).toBe('electrified');
+    expect(getTile(trampExec.state, { col: 3, row: 2 }).kind).toBe('electrified');
+    expect(getTile(trampExec.state, { col: 3, row: 4 }).kind).toBe('electrified');
+
+    // Piston push: pawn captures diagonally on column 2, pushing electric_knight (2,1) -> (2,2).
+    registerMutation(pistonMutation);
+    const pistonState = createInitialState({
+      activeMutations: ['piston'],
+      pieces: [
+        createPiece({ id: 'pk', kind: 'king', team: 'player', col: 0, row: 0 }),
+        createPiece({ id: 'pp', kind: 'pawn', team: 'player', col: 1, row: 2 }),
+        createPiece({ id: 'ep', kind: 'pawn', team: 'enemy', col: 2, row: 3 }),
+        createPiece({ id: 'ekn', kind: 'electric_knight', team: 'player', col: 2, row: 1 }),
+        createPiece({ id: 'ek', kind: 'king', team: 'enemy', col: 5, row: 5 }),
+      ],
+    });
+
+    const pistonMove = getLegalMoves(pistonState, 'pp').find(
+      (m) => m.to.col === 2 && m.to.row === 3,
+    );
+    expect(pistonMove).toBeDefined();
+    if (!pistonMove) return;
+
+    const pistonExec = executeMove(pistonState, pistonMove);
+    expect(getPieceById(pistonExec.state, 'ekn')?.pos).toEqual({ col: 2, row: 2 });
+    expect(getTile(pistonExec.state, { col: 1, row: 2 }).kind).toBe('electrified');
+    expect(getTile(pistonExec.state, { col: 3, row: 2 }).kind).toBe('electrified');
+  });
+
+  it('triggers false_king taunt pull when slid by lateral_gravity', () => {
+    const state = createInitialState({
+      activeBosses: ['lateral_gravity_right'],
+      pieces: [
+        createPiece({ id: 'pk', kind: 'king', team: 'player', col: 0, row: 0 }),
+        createPiece({ id: 'fk', kind: 'false_king', team: 'player', col: 2, row: 2 }),
+        createPiece({ id: 'e_pull', kind: 'pawn', team: 'enemy', col: 5, row: 2 }),
+        createPiece({ id: 'ek', kind: 'king', team: 'enemy', col: 5, row: 5 }),
+      ],
+    });
+    const events: GameEvent[] = [];
+    const ctx: HookContext = {
+      state,
+      events,
+      chainDepth: 0,
+      emit: (ev) => {
+        events.push(ev);
+        return true;
+      },
+      nextRandom: () => 0.5,
+      isDryRun: false,
+    };
+
+    // false_king slides (2,2)->(3,2); e_pull stays at col 5 (dist 2 -> pulled to 4,2).
+    applyLateralGravity(ctx, 'right');
+    expect(getPieceById(ctx.state, 'fk')?.pos).toEqual({ col: 3, row: 2 });
+    const pulled = getPieceById(ctx.state, 'e_pull');
+    expect(pulled?.pos).toEqual({ col: 4, row: 2 });
+    expect(pulled?.tags).toContain('taunted');
+    expect(
+      events.some(
+        (e) => e.type === 'PIECE_PUSHED' && e.pieceId === 'e_pull' && e.sourceId === 'fk',
+      ),
+    ).toBe(true);
+  });
+
+  it('respects maxChainDepth safety cap when triggering mutant arrival effects', () => {
+    const state = createInitialState({
+      pieces: [
+        createPiece({ id: 'pk', kind: 'king', team: 'player', col: 0, row: 0 }),
+        createPiece({ id: 'ekn', kind: 'electric_knight', team: 'player', col: 2, row: 2 }),
+        createPiece({ id: 'ek', kind: 'king', team: 'enemy', col: 5, row: 5 }),
+      ],
+    });
+    const events: GameEvent[] = [];
+    const ctx: HookContext = {
+      state,
+      events,
+      chainDepth: state.safety.maxChainDepth,
+      emit: (ev) => {
+        events.push(ev);
+        return true;
+      },
+      nextRandom: () => 0.5,
+      isDryRun: false,
+    };
+
+    triggerMutantArrivalEffects(ctx, 'ekn', { col: 2, row: 2 });
+    expect(events).toEqual([
+      {
+        type: 'CHAIN_CAP_REACHED',
+        limit: 'maxChainDepth',
+        value: state.safety.maxChainDepth,
+      },
+    ]);
+    expect(getTile(ctx.state, { col: 2, row: 3 }).kind).toBe('normal');
   });
 });

@@ -1,5 +1,6 @@
 import { createPiece, getPieceAt, movePiece, placePiece } from '../board';
 import { isInBounds, mirrorCoordHorizontal } from '../coords';
+import { triggerMutantArrivalEffects } from '../promotion';
 import { applyTileEffectOnEnter, type TileEffectCallbacks } from '../tiles';
 import type { BossModifierId, Coord, GameState, HookContext, Piece } from '../types';
 
@@ -50,6 +51,8 @@ export function applyLateralGravity(
       to: target,
       direction,
     });
+
+    triggerMutantArrivalEffects(ctx, piece.id, target);
 
     if (tileCallbacks) {
       applyTileEffectOnEnter(ctx, piece.id, target, { dx, dy: 0 }, tileCallbacks);
