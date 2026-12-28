@@ -1,5 +1,5 @@
-import { getPieceAt, getPieceById, getTile, movePiece, setTile } from '../board';
-import { coordKey, isInBounds, stepWithBounce } from '../coords';
+import { getPieceAt, getPieceById, getTile, movePiece, setTile, updatePiece } from '../board';
+import { coordKey, getAdjacentCoords, isInBounds, stepWithBounce } from '../coords';
 import { triggerMutantArrivalEffects } from '../promotion';
 import type {
   Coord,
@@ -14,6 +14,9 @@ import type {
 } from '../types';
 
 export const TILE_GOLDEN_REWARD = 3;
+export const ALTAR_SACRIFICE_GOLD = 2;
+export const ALTAR_SACRIFICE_BONUS_MOVES = 1;
+export const MAX_ALTAR_REWARDS_PER_ROOM = 3;
 export const STUNNED_TAG = 'stunned';
 
 export type DestroyPieceCallback = (
@@ -118,9 +121,34 @@ function consumeTileCharge(ctx: HookContext, tile: TileState): void {
   }
 }
 
+function applyElectrifiedShockToEnemy(ctx: HookContext, enemyId: string, emitArc: boolean): void {
+  const latest = getPieceById(ctx.state, enemyId);
+  if (latest?.team !== 'enemy') return;
+
+  const nextTags = addPieceTag(latest, STUNNED_TAG);
+  if (latest.hp > 1) {
+    ctx.state = updatePiece(ctx.state, latest.id, {
+      tags: nextTags,
+      hp: latest.hp - 1,
+      ...(latest.material === 'reinforced' ? { material: 'normal' } : {}),
+    });
+  } else if (nextTags !== latest.tags) {
+    ctx.state = updatePiece(ctx.state, latest.id, { tags: nextTags });
+  }
+
+  if (emitArc) {
+    ctx.emit({
+      type: 'TILE_TRIGGERED',
+      coord: { col: latest.pos.col, row: latest.pos.row },
+      kind: 'electrified',
+      pieceId: latest.id,
+    });
+  }
+}
+
 /**
  * Resolves the effect of a piece entering a special tile.
- * Respects `ctx.state.safety.maxChainDepth` against recursive trampoline chains.
+ * Respects `ctx.state.safety.maxChainDepth` against recursive trampoline/lightning chains.
  */
 export function applyTileEffectOnEnter(
   ctx: HookContext,
@@ -225,17 +253,42 @@ export function applyTileEffectOnEnter(
 
     case 'electrified': {
       if (piece.team === 'enemy') {
-        const currentPiece = getPieceById(ctx.state, piece.id);
-        if (currentPiece) {
-          const nextTags = addPieceTag(currentPiece, STUNNED_TAG);
-          ctx.state = {
-            ...ctx.state,
-            pieces: ctx.state.pieces.map((p) =>
-              p.id === currentPiece.id ? { ...p, tags: nextTags } : p,
-            ),
-          };
+        // Non-lethal stun + armor crack on primary target, then chain lightning to connected enemies.
+        applyElectrifiedShockToEnemy(ctx, piece.id, false);
+
+        const visited = new Set<string>([piece.id]);
+        const queue: Coord[] = [{ col: coord.col, row: coord.row }];
+        let chainedCount = 0;
+
+        while (queue.length > 0) {
+          const origin = queue.shift();
+          if (!origin) break;
+
+          const adjCoords = getAdjacentCoords(origin, ctx.state.config, true);
+          const adjacentEnemies = adjCoords
+            .map((c) => getPieceAt(ctx.state, c))
+            .filter((p): p is Piece => p !== null && p.team === 'enemy' && !visited.has(p.id))
+            .sort(
+              (a, b) => a.pos.row - b.pos.row || a.pos.col - b.pos.col || a.id.localeCompare(b.id),
+            );
+
+          for (const adjEnemy of adjacentEnemies) {
+            if (ctx.chainDepth + chainedCount >= ctx.state.safety.maxChainDepth) {
+              ctx.emit({
+                type: 'CHAIN_CAP_REACHED',
+                limit: 'maxChainDepth',
+                value: ctx.chainDepth + chainedCount,
+              });
+              queue.length = 0;
+              break;
+            }
+            visited.add(adjEnemy.id);
+            chainedCount += 1;
+            applyElectrifiedShockToEnemy(ctx, adjEnemy.id, true);
+            queue.push({ col: adjEnemy.pos.col, row: adjEnemy.pos.row });
+          }
         }
-        callbacks.destroyPiece(ctx, piece.id, 'tile', 'electrified', callbacks.destroyedIds);
+
         consumeTileCharge(ctx, tile);
       }
       return;
@@ -285,17 +338,29 @@ export function applyGoldenTilesAlongPath(
 }
 
 /**
- * Creates a sacrifice altar when an enemy captures a player piece on a normal square.
+ * Creates a sacrifice altar when an enemy captures a non-king player piece on a normal square
+ * and grants a capped tactical sacrifice bonus (+1 move and +2 gold).
  */
 export function handleAltarCreationOnEnemyCapture(
   ctx: HookContext,
   capturedPiece: Piece,
   at: Coord,
+  awardGold?: AwardGoldCallback,
 ): void {
-  if (capturedPiece.team !== 'player') return;
+  if (capturedPiece.team !== 'player' || capturedPiece.kind === 'king') return;
   const tile = getTile(ctx.state, at);
-  if (tile.kind === 'normal') {
-    createAltar(ctx, at, capturedPiece.id);
+  if (tile.kind !== 'normal') return;
+
+  createAltar(ctx, at, capturedPiece.id);
+
+  const used = ctx.state.altarRewardsUsed ?? 0;
+  if (used < MAX_ALTAR_REWARDS_PER_ROOM) {
+    ctx.state = {
+      ...ctx.state,
+      movesRemaining: ctx.state.movesRemaining + ALTAR_SACRIFICE_BONUS_MOVES,
+      altarRewardsUsed: used + 1,
+    };
+    awardGold?.(ctx, ALTAR_SACRIFICE_GOLD, 'altar_sacrifice', at);
   }
 }
 

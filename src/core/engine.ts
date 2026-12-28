@@ -875,7 +875,12 @@ function scoreEnemyMove(
  */
 export function computeEnemyTurn(state: GameState): EnemyIntent | null {
   if (state.status !== 'playing') return null;
-  const legalMoves = getAllLegalMoves(state, 'enemy', getMutationModifierResolver(true));
+  const legalMoves = getAllLegalMoves(state, 'enemy', getMutationModifierResolver(true)).filter(
+    (move) => {
+      const piece = getPieceById(state, move.pieceId);
+      return piece !== undefined && !hasPieceTag(piece, STUNNED_TAG);
+    },
+  );
   if (legalMoves.length === 0) return null;
 
   let best: EnemyIntent | null = null;
@@ -930,14 +935,16 @@ export function executeEnemyTurn(state: GameState): {
     awardGold,
   };
 
+  const initiallyStunnedIds = new Set(
+    getPieces(ctx.state, { team: 'enemy' })
+      .filter((p) => hasPieceTag(p, STUNNED_TAG))
+      .map((p) => p.id),
+  );
+
   const intent = state.enemyIntent ?? computeEnemyTurn(ctx.state);
   if (intent) {
     const actingPiece = getPieceById(ctx.state, intent.pieceId);
-    if (actingPiece && hasPieceTag(actingPiece, STUNNED_TAG)) {
-      ctx.state = updatePiece(ctx.state, actingPiece.id, {
-        tags: removePieceTag(actingPiece, STUNNED_TAG),
-      });
-    } else if (actingPiece) {
+    if (actingPiece && !hasPieceTag(actingPiece, STUNNED_TAG)) {
       const { move } = intent;
       const target = getPieceAt(ctx.state, move.to);
       let capturedPieceId: string | undefined;
@@ -972,7 +979,7 @@ export function executeEnemyTurn(state: GameState): {
       }
 
       if (capturedPlayerPiece) {
-        handleAltarCreationOnEnemyCapture(ctx, capturedPlayerPiece, move.to);
+        handleAltarCreationOnEnemyCapture(ctx, capturedPlayerPiece, move.to, awardGold);
       }
 
       ctx.emit({
@@ -999,6 +1006,16 @@ export function executeEnemyTurn(state: GameState): {
           });
         }
       }
+    }
+  }
+
+  // Clear stun tags that were active at the start of this enemy turn after skipping action.
+  for (const stunnedId of initiallyStunnedIds) {
+    const current = getPieceById(ctx.state, stunnedId);
+    if (current && hasPieceTag(current, STUNNED_TAG)) {
+      ctx.state = updatePiece(ctx.state, stunnedId, {
+        tags: removePieceTag(current, STUNNED_TAG),
+      });
     }
   }
 
