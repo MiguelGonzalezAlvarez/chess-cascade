@@ -182,6 +182,7 @@ describe('mutant promotions', () => {
   it('shatters crystal_queen on a multi-kill X-ray move counting all captures', () => {
     registerMutation(createXrayMutation(1));
     const state = createInitialState({
+      activeMutations: ['xray'],
       pieces: [
         createPiece({ id: 'pk', kind: 'king', team: 'player', col: 0, row: 5 }),
         createPiece({
@@ -241,6 +242,7 @@ describe('mutant promotions', () => {
     // Piston push: pawn captures diagonally on column 2, pushing electric_knight (2,1) -> (2,2).
     registerMutation(pistonMutation);
     const pistonState = createInitialState({
+      activeMutations: ['piston'],
       pieces: [
         createPiece({ id: 'pk', kind: 'king', team: 'player', col: 0, row: 0 }),
         createPiece({ id: 'pp', kind: 'pawn', team: 'player', col: 1, row: 2 }),
