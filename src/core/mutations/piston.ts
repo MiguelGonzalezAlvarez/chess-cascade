@@ -2,6 +2,7 @@ import { getPieceAt, getPieces, movePiece } from '../board';
 import { isInBounds } from '../coords';
 import { awardGold, destroyPieceWithHooks } from '../engine';
 import { getPawnDirection } from '../moves';
+import { triggerMutantArrivalEffects } from '../promotion';
 import { applyTileEffectOnEnter } from '../tiles';
 import type { MutationDef } from '../types';
 
@@ -51,6 +52,8 @@ export const pistonMutation: MutationDef = {
           to: dest,
           sourceId: piece.id,
         });
+
+        triggerMutantArrivalEffects(ctx, currentAlly.id, dest);
 
         applyTileEffectOnEnter(
           ctx,
